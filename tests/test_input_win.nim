@@ -1,7 +1,8 @@
 ## Tests for key/chord parsing, virtual-screen coord normalization, clipboard round-trip (restores prior text),
 ## and visible window discovery.
 
-import std/unittest
+import std/[options, unittest]
+import winim/lean
 import nim_wincap/types as wctypes
 import ../src/cu_server/[input, windows]
 
@@ -39,3 +40,16 @@ suite "computer-use-nim input & windows":
     check wins.len > 0
     check wins[0].hwnd != 0
     check wins[0].pid > 0
+
+  test "getMonitorsPhysical finds primary monitor":
+    let mons = getMonitorsPhysical()
+    check mons.len >= 1
+    let prim = getMonitorByIndex(0)
+    check prim.isSome
+    check prim.get().rect.width > 0
+    check prim.get().rect.height > 0
+
+  test "ensureForegroundDetailed handles invalid hwnd cleanly":
+    let bad = ensureForegroundDetailed(cast[HWND](0))
+    check not bad.focused
+    check bad.strategy == "invalid_hwnd"

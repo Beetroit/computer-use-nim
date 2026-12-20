@@ -3,7 +3,7 @@
 import std/[options, os, strutils]
 import winim/lean
 import winim/inc/[winuser, dwmapi, shellapi]
-import nim_wincap/types as wctypes
+import nim_wincap/[types as wctypes, dpi as wcdpi]
 import nim_winuia/com as uiacom
 
 const
@@ -19,6 +19,10 @@ type
     rect*: wctypes.Rect
     minimized*: bool
     maximized*: bool
+
+  FocusResult* = object
+    focused*: bool
+    strategy*: string
 
 proc readWindowTextUtf8(hwnd: HWND): string =
   let n = GetWindowTextLengthW(hwnd)
@@ -128,25 +132,133 @@ proc isOwnedOrSamePid*(candidate, target: HWND): bool =
   let tPid = getWindowPid(target)
   cPid > 0 and cPid == tPid
 
-proc ensureForeground*(targetHwnd: HWND, allowSamePidModal: bool = true): bool =
-  ## Brings target window to foreground (unless an owned/same-PID modal dialog already has focus).
+proc isTargetOrModalFocused(targetHwnd: HWND, allowSamePidModal: bool): bool {.inline.} =
+  let cur = GetForegroundWindow()
+  cur == targetHwnd or (allowSamePidModal and isOwnedOrSamePid(cur, targetHwnd))
+
+proc pollForeground(targetHwnd: HWND, allowSamePidModal: bool, attempts: int = 4, stepMs: int = 25): bool =
+  for _ in 0 ..< attempts:
+    if isTargetOrModalFocused(targetHwnd, allowSamePidModal):
+      return true
+    sleep(stepMs)
+  isTargetOrModalFocused(targetHwnd, allowSamePidModal)
+
+proc tapAltKey() =
+  ## Brief synthetic Alt tap to satisfy Windows ForegroundLockTimeout restrictions.
+  var inputs: array[2, INPUT]
+  inputs[0].`type` = DWORD(INPUT_KEYBOARD)
+  inputs[0].ki = KEYBDINPUT(wVk: uint16(VK_MENU), wScan: 0, dwFlags: DWORD(0), time: 0, dwExtraInfo: 0)
+  inputs[1].`type` = DWORD(INPUT_KEYBOARD)
+  inputs[1].ki = KEYBDINPUT(wVk: uint16(VK_MENU), wScan: 0, dwFlags: DWORD(KEYEVENTF_KEYUP), time: 0, dwExtraInfo: 0)
+  discard SendInput(UINT(2), addr inputs[0], int32(sizeof(INPUT)))
+
+proc ensureForegroundDetailed*(targetHwnd: HWND, allowSamePidModal: bool = true): FocusResult =
+  ## Brings target window to foreground using a 4-step escalation ladder:
+  ## already -> direct -> AttachThreadInput -> Alt unlock -> Z-order topmost bounce.
   if targetHwnd == 0 or IsWindow(targetHwnd) == 0:
-    return false
-  let fg = GetForegroundWindow()
-  if fg == targetHwnd:
-    return true
-  if allowSamePidModal and isOwnedOrSamePid(fg, targetHwnd):
-    return true
+    return FocusResult(focused: false, strategy: "invalid_hwnd")
+  if isTargetOrModalFocused(targetHwnd, allowSamePidModal):
+    return FocusResult(focused: true, strategy: "already")
+
   if IsIconic(targetHwnd) != 0:
     discard ShowWindow(targetHwnd, SW_RESTORE)
+
+  # 1. Direct attempt
   discard BringWindowToTop(targetHwnd)
   discard SetForegroundWindow(targetHwnd)
-  for _ in 0 ..< 10:
-    sleep(25)
-    let cur = GetForegroundWindow()
-    if cur == targetHwnd or (allowSamePidModal and isOwnedOrSamePid(cur, targetHwnd)):
-      return true
-  false
+  if pollForeground(targetHwnd, allowSamePidModal, attempts = 4, stepMs = 25):
+    return FocusResult(focused: true, strategy: "direct")
+
+  # 2. AttachThreadInput bypass (attach our thread to foreground and target threads)
+  let fg = GetForegroundWindow()
+  let curTid = GetCurrentThreadId()
+  let fgTid = if fg != 0: GetWindowThreadProcessId(fg, nil) else: DWORD(0)
+  let targTid = GetWindowThreadProcessId(targetHwnd, nil)
+  var attachedFg = false
+  var attachedTarg = false
+  if fgTid != 0 and fgTid != curTid:
+    attachedFg = AttachThreadInput(curTid, fgTid, TRUE) != 0
+  if targTid != 0 and targTid != curTid and targTid != fgTid:
+    attachedTarg = AttachThreadInput(curTid, targTid, TRUE) != 0
+  try:
+    discard BringWindowToTop(targetHwnd)
+    discard SetForegroundWindow(targetHwnd)
+    discard SetFocus(targetHwnd)
+  finally:
+    if attachedTarg:
+      discard AttachThreadInput(curTid, targTid, FALSE)
+    if attachedFg:
+      discard AttachThreadInput(curTid, fgTid, FALSE)
+  if pollForeground(targetHwnd, allowSamePidModal, attempts = 4, stepMs = 25):
+    return FocusResult(focused: true, strategy: "attach_thread")
+
+  # 3. Synthetic Alt tap unlock fallback
+  tapAltKey()
+  sleep(15)
+  discard BringWindowToTop(targetHwnd)
+  discard SetForegroundWindow(targetHwnd)
+  if pollForeground(targetHwnd, allowSamePidModal, attempts = 6, stepMs = 25):
+    return FocusResult(focused: true, strategy: "alt_unlock")
+
+  # 4. Last-resort Z-order bounce so the window is at least visibly on top
+  discard SetWindowPos(targetHwnd, HWND_TOPMOST, 0, 0, 0, 0, DWORD(SWP_NOMOVE or SWP_NOSIZE))
+  discard SetWindowPos(targetHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, DWORD(SWP_NOMOVE or SWP_NOSIZE))
+  let ok = pollForeground(targetHwnd, allowSamePidModal, attempts = 2, stepMs = 20)
+  FocusResult(focused: ok, strategy: "topmost_fallback")
+
+proc ensureForeground*(targetHwnd: HWND, allowSamePidModal: bool = true): bool =
+  ## Brings target window to foreground (unless an owned/same-PID modal dialog already has focus).
+  ensureForegroundDetailed(targetHwnd, allowSamePidModal).focused
+
+proc getMonitorsPhysical*(): seq[wctypes.MonitorInfo] =
+  wcdpi.enableDpiAwareness()
+  wcdpi.listMonitors()
+
+proc getMonitorByIndex*(monitorIndex: int): Option[wctypes.MonitorInfo] =
+  let monitors = getMonitorsPhysical()
+  if monitors.len == 0:
+    return none(wctypes.MonitorInfo)
+  if monitorIndex <= 0:
+    for m in monitors:
+      if m.isPrimary:
+        return some(m)
+    return some(monitors[0])
+  for m in monitors:
+    if m.index == monitorIndex:
+      return some(m)
+  none(wctypes.MonitorInfo)
+
+proc moveWindowToRect*(hwnd: HWND, x, y, w, h: int32, focus: bool = true): tuple[moved: bool, focusResult: FocusResult, rect: wctypes.Rect] =
+  if hwnd == 0 or IsWindow(hwnd) == 0:
+    return (false, FocusResult(focused: false, strategy: "invalid_hwnd"), wctypes.Rect())
+  if IsZoomed(hwnd) != 0 or IsIconic(hwnd) != 0:
+    discard ShowWindow(hwnd, SW_RESTORE)
+  let ok = SetWindowPos(hwnd, 0, x, y, max(100'i32, w), max(100'i32, h), DWORD(SWP_NOZORDER or SWP_NOACTIVATE)) != 0
+  let fr = if focus: ensureForegroundDetailed(hwnd) else: FocusResult(focused: isTargetOrModalFocused(hwnd, true), strategy: "skipped")
+  (ok, fr, getWindowRectPhysical(hwnd))
+
+proc moveWindowToMonitor*(hwnd: HWND, monitorIndex: int = 0, maximize: bool = false, focus: bool = true): tuple[moved: bool, focusResult: FocusResult, rect: wctypes.Rect, monitor: wctypes.MonitorInfo] =
+  if hwnd == 0 or IsWindow(hwnd) == 0:
+    return (false, FocusResult(focused: false, strategy: "invalid_hwnd"), wctypes.Rect(), wctypes.MonitorInfo())
+  let monOpt = getMonitorByIndex(monitorIndex)
+  if monOpt.isNone:
+    raise newException(ValueError, "Monitor index not found: " & $monitorIndex)
+  let mon = monOpt.get()
+  let curRect = getWindowRectPhysical(hwnd)
+  if IsZoomed(hwnd) != 0 or IsIconic(hwnd) != 0:
+    discard ShowWindow(hwnd, SW_RESTORE)
+  let mw = max(100'i32, mon.rect.width)
+  let mh = max(100'i32, mon.rect.height)
+  let pad = if maximize: 0'i32 else: 40'i32
+  let w = clamp((if curRect.width > 100: curRect.width else: (mw * 3) div 4), 200'i32, max(200'i32, mw - pad * 2))
+  let h = clamp((if curRect.height > 100: curRect.height else: (mh * 3) div 4), 200'i32, max(200'i32, mh - pad * 2))
+  let x = mon.rect.left + (if maximize: 0'i32 else: max(0'i32, (mw - w) div 2))
+  let y = mon.rect.top + (if maximize: 0'i32 else: max(0'i32, (mh - h) div 2))
+  let moved = SetWindowPos(hwnd, 0, x, y, w, h, DWORD(SWP_NOZORDER or SWP_NOACTIVATE)) != 0
+  if maximize:
+    discard ShowWindow(hwnd, SW_MAXIMIZE)
+  let fr = if focus: ensureForegroundDetailed(hwnd) else: FocusResult(focused: isTargetOrModalFocused(hwnd, true), strategy: "skipped")
+  (moved, fr, getWindowRectPhysical(hwnd), mon)
 
 proc controlWindow*(hwnd: HWND, action: string): bool =
   if hwnd == 0 or IsWindow(hwnd) == 0:

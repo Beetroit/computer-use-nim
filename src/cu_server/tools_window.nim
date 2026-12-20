@@ -3,6 +3,7 @@
 import std/[json, locks, options, tables]
 import winim/lean
 import nim_mcp/[types as mcptypes, server]
+import nim_wincap/types as wctypes
 import ./[audit, failsafe, input, state, system_actions, windows]
 
 proc winToJson(w: WindowSummary): JsonNode =
@@ -63,8 +64,34 @@ proc registerWindowTools*(mcp: McpServer, st: AppState, pm: PowerManager) =
   )
 
   mcp.registerTool(
+    "list_monitors",
+    "List physical display monitors with 1-based index, primary flag, device name, and physical pixel bounds.",
+    %*{"type": "object", "properties": {}},
+    proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      var arr = newJArray()
+      {.gcsafe.}:
+        for m in getMonitorsPhysical():
+          arr.add(%*{
+            "index": m.index,
+            "is_primary": m.isPrimary,
+            "device_name": m.deviceName,
+            "rect": {
+              "left": m.rect.left,
+              "top": m.rect.top,
+              "right": m.rect.right,
+              "bottom": m.rect.bottom,
+              "width": m.rect.width,
+              "height": m.rect.height
+            }
+          })
+      okText($(%*{"monitors": arr})),
+    annotations = some(McpToolAnnotations(readOnlyHint: some(true))),
+    requiredScopes = ["read"]
+  )
+
+  mcp.registerTool(
     "focus_window",
-    "Bring a window to the foreground by hwnd or title substring.",
+    "Bring a window to the foreground by hwnd or title substring (uses AttachThreadInput, Alt-unlock, and Z-order fallbacks).",
     %*{
       "type": "object",
       "properties": {
@@ -78,8 +105,64 @@ proc registerWindowTools*(mcp: McpServer, st: AppState, pm: PowerManager) =
       let found = findWindowByFilter(title, hw)
       if found.isNone:
         return errorResult("Window not found.")
-      let ok = ensureForeground(cast[HWND](found.get().hwnd))
-      okText($(%*{"focused": ok, "window": winToJson(found.get())})),
+      let fr = ensureForegroundDetailed(cast[HWND](found.get().hwnd))
+      okText($(%*{"focused": fr.focused, "strategy": fr.strategy, "window": winToJson(found.get())})),
+    requiredScopes = ["input"]
+  )
+
+  mcp.registerTool(
+    "move_window",
+    "Move a window to a target monitor (0 = primary, 1+ = list_monitors index) or explicit physical coordinates, optionally maximizing and focusing it.",
+    %*{
+      "type": "object",
+      "properties": {
+        "hwnd": {"type": "integer"},
+        "title": {"type": "string"},
+        "monitor": {"type": "integer", "minimum": 0},
+        "x": {"type": "integer"},
+        "y": {"type": "integer"},
+        "width": {"type": "integer", "minimum": 100},
+        "height": {"type": "integer", "minimum": 100},
+        "maximize": {"type": "boolean", "default": false},
+        "focus": {"type": "boolean", "default": true}
+      }
+    },
+    proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      let hw = if args.hasKey("hwnd") and args["hwnd"].kind == JInt: args["hwnd"].getBiggestInt() else: 0'i64
+      let title = if args.hasKey("title") and args["title"].kind == JString: args["title"].getStr() else: ""
+      let found = findWindowByFilter(title, hw)
+      if found.isNone:
+        return errorResult("Window not found.")
+      let targetHwnd = cast[HWND](found.get().hwnd)
+      let maximize = args.hasKey("maximize") and args["maximize"].kind == JBool and args["maximize"].getBool()
+      let focus = not (args.hasKey("focus") and args["focus"].kind == JBool and not args["focus"].getBool())
+      if args.hasKey("x") and args.hasKey("y") and args["x"].kind == JInt and args["y"].kind == JInt:
+        let cur = found.get().rect
+        let x = int32(args["x"].getInt())
+        let y = int32(args["y"].getInt())
+        let w = if args.hasKey("width") and args["width"].kind == JInt: int32(args["width"].getInt()) else: cur.width
+        let h = if args.hasKey("height") and args["height"].kind == JInt: int32(args["height"].getInt()) else: cur.height
+        let res = moveWindowToRect(targetHwnd, x, y, w, h, focus)
+        if maximize:
+          discard controlWindow(targetHwnd, "maximize")
+        return okText($(%*{
+          "moved": res.moved,
+          "focused": res.focusResult.focused,
+          "strategy": res.focusResult.strategy,
+          "hwnd": found.get().hwnd,
+          "rect": {"left": res.rect.left, "top": res.rect.top, "right": res.rect.right, "bottom": res.rect.bottom}
+        }))
+      let monIdx = if args.hasKey("monitor") and args["monitor"].kind == JInt: args["monitor"].getInt() else: 0
+      {.gcsafe.}:
+        let res = moveWindowToMonitor(targetHwnd, monIdx, maximize, focus)
+        return okText($(%*{
+          "moved": res.moved,
+          "focused": res.focusResult.focused,
+          "strategy": res.focusResult.strategy,
+          "hwnd": found.get().hwnd,
+          "monitor": {"index": res.monitor.index, "is_primary": res.monitor.isPrimary, "device_name": res.monitor.deviceName},
+          "rect": {"left": res.rect.left, "top": res.rect.top, "right": res.rect.right, "bottom": res.rect.bottom}
+        })),
     requiredScopes = ["input"]
   )
 
@@ -128,14 +211,15 @@ proc registerWindowTools*(mcp: McpServer, st: AppState, pm: PowerManager) =
 
   mcp.registerTool(
     "window_control",
-    "Control window state: maximize, minimize, restore, or close.",
+    "Control window state: maximize, minimize, restore, or close. Optional monitor (0 = primary, 1+ = list_monitors index) moves before maximizing/restoring.",
     %*{
       "type": "object",
       "required": ["action"],
       "properties": {
         "hwnd": {"type": "integer"},
         "title": {"type": "string"},
-        "action": {"type": "string", "enum": ["maximize", "minimize", "restore", "close"]}
+        "action": {"type": "string", "enum": ["maximize", "minimize", "restore", "close"]},
+        "monitor": {"type": "integer", "minimum": 0}
       }
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
@@ -145,7 +229,18 @@ proc registerWindowTools*(mcp: McpServer, st: AppState, pm: PowerManager) =
       let found = findWindowByFilter(title, hw)
       if found.isNone:
         return errorResult("Window not found.")
-      let ok = controlWindow(cast[HWND](found.get().hwnd), action)
+      let targetHwnd = cast[HWND](found.get().hwnd)
+      if args.hasKey("monitor") and args["monitor"].kind == JInt and action in ["maximize", "restore"]:
+        let monIdx = args["monitor"].getInt()
+        {.gcsafe.}:
+          let res = moveWindowToMonitor(targetHwnd, monIdx, maximize = (action == "maximize"), focus = false)
+          return okText($(%*{
+            "ok": res.moved,
+            "action": action,
+            "hwnd": found.get().hwnd,
+            "monitor": res.monitor.index
+          }))
+      let ok = controlWindow(targetHwnd, action)
       okText($(%*{"ok": ok, "action": action, "hwnd": found.get().hwnd})),
     requiredScopes = ["input"]
   )
