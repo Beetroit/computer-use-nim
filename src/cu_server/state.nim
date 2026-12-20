@@ -59,9 +59,10 @@ proc newAppState*(cfg: ServerConfig, startHotkey: bool = true, onTrip: FailsafeC
   initLock(result.uiaLock)
   initLock(result.officeLock)
 
-proc ensureCaptureLocked*(st: AppState) =
+proc ensureCaptureLocked*(st: AppState) {.gcsafe.} =
   if not st.capReady:
-    st.capSession = initCaptureSession(primaryMonitor().rect)
+    {.gcsafe.}:
+      st.capSession = initCaptureSession(primaryMonitor().rect)
     st.capReady = true
 
 proc ensureUiaLocked*(st: AppState): uiaclient.UiaClient =
