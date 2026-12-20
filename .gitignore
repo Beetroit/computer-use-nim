@@ -1,0 +1,10 @@
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+nimcache/
+.nimcache/
+build/
+dist/
+project_state.md
