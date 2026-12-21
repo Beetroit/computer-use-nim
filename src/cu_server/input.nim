@@ -6,12 +6,14 @@ import winim/lean
 import winim/inc/[winuser, objbase, mmsystem]
 import nim_wincap/types as wctypes
 import nim_winuia/com as uiacom
+import ./[path_engine, pen_input]
 
 const
   MapvkVkToVsc = UINT(0)
   WheelDelta = 120'i32
   CfUnicodeText = UINT(13)
   GmemMoveable = UINT(0x0002)
+  MouseEventfMoveNoCoalesce = DWORD(0x2000)
 
 const ExtendedVks = [
   VK_PRIOR, VK_NEXT, VK_END, VK_HOME,
@@ -84,6 +86,21 @@ type
     elapsedMs*: int
     maxSyncWaitMs*: int
 
+  StrokeExecResult* = object
+    strokesDrawn*: int
+    pointsSent*: int
+    elapsedMs*: int
+    maxSyncWaitMs*: int
+    endActual*: tuple[x: int32, y: int32]
+    abortedReason*: string
+    backendUsed*: string
+
+  InputCancelCheck* = proc(): bool {.gcsafe.}
+
+  HeldInputState* = object
+    buttons*: seq[string]
+    vks*: seq[int32]
+
 proc toAbsVirtualCoord*(x, y: int32, virtualRect: wctypes.Rect): tuple[ax: int32, ay: int32] =
   let vw = max(1'i64, int64(virtualRect.width) - 1'i64)
   let vh = max(1'i64, int64(virtualRect.height) - 1'i64)
@@ -140,25 +157,117 @@ proc makeUnicodeInput(codeUnit: uint16, keyUp: bool): INPUT =
     dwExtraInfo: 0
   )
 
-proc moveCursor*(x, y: int32) =
-  let (ax, ay) = toAbsVirtualCoord(x, y, virtualScreenRect())
-  var inputs = @[makeMouseInput(ax, ay, 0, DWORD(MOUSEEVENTF_MOVE or MOUSEEVENTF_ABSOLUTE or MOUSEEVENTF_VIRTUALDESK))]
+proc mouseButtonFlags*(button: string): tuple[downFlag: DWORD, upFlag: DWORD] =
+  case button.toLowerAscii()
+  of "left": (DWORD(MOUSEEVENTF_LEFTDOWN), DWORD(MOUSEEVENTF_LEFTUP))
+  of "right": (DWORD(MOUSEEVENTF_RIGHTDOWN), DWORD(MOUSEEVENTF_RIGHTUP))
+  of "middle": (DWORD(MOUSEEVENTF_MIDDLEDOWN), DWORD(MOUSEEVENTF_MIDDLEUP))
+  else: raise newException(ValueError, "Invalid mouse button: " & button)
+
+proc moveCursorWithRect*(x, y: int32, vRect: wctypes.Rect, nocoalesce: bool = false) =
+  let (ax, ay) = toAbsVirtualCoord(x, y, vRect)
+  var flags = DWORD(MOUSEEVENTF_MOVE or MOUSEEVENTF_ABSOLUTE or MOUSEEVENTF_VIRTUALDESK)
+  if nocoalesce:
+    flags = flags or MouseEventfMoveNoCoalesce
+  var inputs = @[makeMouseInput(ax, ay, 0, flags)]
   sendInputs(inputs)
 
-proc clickAt*(x, y: int32, button: string = "left", doubleClick: bool = false) =
+proc moveCursor*(x, y: int32) =
+  moveCursorWithRect(x, y, virtualScreenRect(), nocoalesce = false)
+
+proc pressModifiers*(modifiers: openArray[string]): seq[int32] =
+  for m in modifiers:
+    let vk = resolveKeyName(m)
+    if vk notin result:
+      result.add(vk)
+  if result.len > 0:
+    var inputs = newSeqOfCap[INPUT](result.len)
+    for vk in result:
+      inputs.add(makeVkInput(vk, keyUp = false))
+    sendInputs(inputs)
+    sleep(10)
+
+proc releaseModifiers*(vks: openArray[int32]) =
+  if vks.len == 0:
+    return
+  var inputs = newSeqOfCap[INPUT](vks.len)
+  for i in countdown(vks.len - 1, 0):
+    inputs.add(makeVkInput(vks[i], keyUp = true))
+  try:
+    sendInputs(inputs)
+  except OSError:
+    discard
+
+proc mouseDown*(st: var HeldInputState, button: string = "left") =
+  let b = button.toLowerAscii()
+  let (downFlag, _) = mouseButtonFlags(b)
+  var inputs = @[makeMouseInput(0, 0, 0, downFlag)]
+  sendInputs(inputs)
+  if b notin st.buttons:
+    st.buttons.add(b)
+
+proc mouseUp*(st: var HeldInputState, button: string = "left") =
+  let b = button.toLowerAscii()
+  let (_, upFlag) = mouseButtonFlags(b)
+  var inputs = @[makeMouseInput(0, 0, 0, upFlag)]
+  sendInputs(inputs)
+  var i = 0
+  while i < st.buttons.len:
+    if st.buttons[i] == b:
+      st.buttons.delete(i)
+    else:
+      inc i
+
+proc keyDown*(st: var HeldInputState, keyName: string) =
+  let vk = resolveKeyName(keyName)
+  var inputs = @[makeVkInput(vk, keyUp = false)]
+  sendInputs(inputs)
+  if vk notin st.vks:
+    st.vks.add(vk)
+
+proc keyUp*(st: var HeldInputState, keyName: string) =
+  let vk = resolveKeyName(keyName)
+  var inputs = @[makeVkInput(vk, keyUp = true)]
+  sendInputs(inputs)
+  var i = 0
+  while i < st.vks.len:
+    if st.vks[i] == vk:
+      st.vks.delete(i)
+    else:
+      inc i
+
+proc releaseAll*(st: var HeldInputState) =
+  ## Safely release all held mouse buttons and keys (used in defer guards).
+  for i in countdown(st.buttons.len - 1, 0):
+    try:
+      let (_, upFlag) = mouseButtonFlags(st.buttons[i])
+      var inputs = @[makeMouseInput(0, 0, 0, upFlag)]
+      sendInputs(inputs)
+    except CatchableError:
+      discard
+  st.buttons.setLen(0)
+  if st.vks.len > 0:
+    releaseModifiers(st.vks)
+    st.vks.setLen(0)
+
+proc clickAt*(x, y: int32, button: string = "left", doubleClick: bool = false,
+              modifiers: openArray[string] = [], holdMs: int = 0) =
+  let heldMods = pressModifiers(modifiers)
+  defer: releaseModifiers(heldMods)
   moveCursor(x, y)
   sleep(15)
-  let b = button.toLowerAscii()
-  let (downFlag, upFlag) =
-    case b
-    of "left": (DWORD(MOUSEEVENTF_LEFTDOWN), DWORD(MOUSEEVENTF_LEFTUP))
-    of "right": (DWORD(MOUSEEVENTF_RIGHTDOWN), DWORD(MOUSEEVENTF_RIGHTUP))
-    of "middle": (DWORD(MOUSEEVENTF_MIDDLEDOWN), DWORD(MOUSEEVENTF_MIDDLEUP))
-    else: raise newException(ValueError, "Invalid mouse button: " & button)
+  let (downFlag, upFlag) = mouseButtonFlags(button)
   let reps = if doubleClick: 2 else: 1
   for i in 0 ..< reps:
-    var inputs = @[makeMouseInput(0, 0, 0, downFlag), makeMouseInput(0, 0, 0, upFlag)]
-    sendInputs(inputs)
+    if holdMs > 0:
+      var downIn = @[makeMouseInput(0, 0, 0, downFlag)]
+      sendInputs(downIn)
+      sleep(holdMs)
+      var upIn = @[makeMouseInput(0, 0, 0, upFlag)]
+      sendInputs(upIn)
+    else:
+      var inputs = @[makeMouseInput(0, 0, 0, downFlag), makeMouseInput(0, 0, 0, upFlag)]
+      sendInputs(inputs)
     if i + 1 < reps:
       sleep(35)
 
@@ -175,7 +284,7 @@ proc computeDragSteps*(x1, y1, x2, y2: int32, durationMs: int, requestedSteps: i
   let byTime = max(1, durationMs div 15)
   clamp(max(byDist, byTime), 12, 120)
 
-proc getCursorPosPhysical(): tuple[x: int32, y: int32] =
+proc getCursorPosPhysical*(): tuple[x: int32, y: int32] =
   var pt: windef.POINT
   if GetCursorPos(addr pt) != 0:
     return (int32(pt.x), int32(pt.y))
@@ -194,18 +303,15 @@ proc syncWindowMessageLoop(hw: HWND, timeoutMs: UINT = 500): int64 =
 proc dragBetweenDetailed*(x1, y1, x2, y2: int32, button: string = "left",
                           steps: int = 0, durationMs: int = 300,
                           hoverSettleMs: int = 20, holdMs: int = 60,
-                          releaseDelayMs: int = 40): DragResult =
+                          releaseDelayMs: int = 40,
+                          modifiers: openArray[string] = []): DragResult =
   ## Perform a robust cross-app drag:
-  ## move -> WM_NULL sync -> hover settle -> button down -> WM_NULL sync -> hold settle ->
+  ## modifiers -> move -> WM_NULL sync -> hover settle -> button down -> WM_NULL sync -> hold settle ->
   ## 1 px SM_CXDRAG micro-ramp -> 1 ms-timer smoothstep interpolation with early/periodic
   ## WM_NULL sync (excluding UI-stall time from pacing) -> WM_NULL sync -> end settle -> button up.
-  let b = button.toLowerAscii()
-  let (downFlag, upFlag) =
-    case b
-    of "left": (DWORD(MOUSEEVENTF_LEFTDOWN), DWORD(MOUSEEVENTF_LEFTUP))
-    of "right": (DWORD(MOUSEEVENTF_RIGHTDOWN), DWORD(MOUSEEVENTF_RIGHTUP))
-    of "middle": (DWORD(MOUSEEVENTF_MIDDLEDOWN), DWORD(MOUSEEVENTF_MIDDLEUP))
-    else: raise newException(ValueError, "Invalid mouse button: " & button)
+  let (downFlag, upFlag) = mouseButtonFlags(button)
+  let heldMods = pressModifiers(modifiers)
+  defer: releaseModifiers(heldMods)
 
   discard timeBeginPeriod(1)
   defer: discard timeEndPeriod(1)
@@ -324,10 +430,147 @@ proc dragBetweenDetailed*(x1, y1, x2, y2: int32, button: string = "left",
     maxSyncWaitMs: int(maxSync)
   )
 
-proc dragBetween*(x1, y1, x2, y2: int32, button: string = "left", steps: int = 0, durationMs: int = 300) =
-  discard dragBetweenDetailed(x1, y1, x2, y2, button, steps = steps, durationMs = durationMs)
+proc dragBetween*(x1, y1, x2, y2: int32, button: string = "left", steps: int = 0,
+                  durationMs: int = 300, modifiers: openArray[string] = []) =
+  discard dragBetweenDetailed(x1, y1, x2, y2, button, steps = steps, durationMs = durationMs, modifiers = modifiers)
 
-proc scrollAt*(x, y: int32, deltaY: int32 = 0, deltaX: int32 = 0) =
+proc drawPolylines*(polylines: openArray[Polyline],
+                    button: string = "left",
+                    modifiers: openArray[string] = [],
+                    speedPxPerSec: float64 = 1200.0,
+                    nocoalesce: bool = true,
+                    downSettleMs: int = 15,
+                    upSettleMs: int = 20,
+                    strokeGapMs: int = 25,
+                    syncEvery: int = 0,
+                    takeoverThresholdPx: int = 45,
+                    backend: string = "mouse",
+                    pressureStart: int32 = 768,
+                    pressureEnd: int32 = 768,
+                    tiltX: int32 = 0,
+                    tiltY: int32 = 0,
+                    cancelCheck: InputCancelCheck = nil): StrokeExecResult =
+  ## Draw one or more continuous polylines with hair-accurate non-coalesced cursor pacing,
+  ## optional Shift/Ctrl/Alt/Space modifiers, curvature-aware speed slowdown, mid-stroke
+  ## failsafe/cancel checking, and human mouse takeover detection.
+  if polylines.len == 0:
+    return StrokeExecResult(endActual: getCursorPosPhysical(), backendUsed: backend)
+
+  let usePen = backend.toLowerAscii() == "pen"
+  let (downFlag, upFlag) = mouseButtonFlags(button)
+  let vRect = virtualScreenRect()
+  let heldMods = pressModifiers(modifiers)
+  defer: releaseModifiers(heldMods)
+
+  discard timeBeginPeriod(1)
+  defer: discard timeEndPeriod(1)
+
+  let tAll = getMonoTime()
+  var totalPoints = 0
+  var drawn = 0
+  var maxSync: int64 = 0
+  var aborted = ""
+  var usedBackend = if usePen: "pen" else: "mouse"
+
+  for sIdx, pl in polylines:
+    if cancelCheck != nil and cancelCheck():
+      aborted = "cancelled_or_failsafe"
+      break
+    let pixPts = toPixelPoints(pl.points)
+    if pixPts.len == 0:
+      continue
+
+    var floatPts = newSeqOfCap[path_engine.PointF](pixPts.len)
+    for p in pixPts:
+      floatPts.add(path_engine.pt(float64(p.x), float64(p.y)))
+    let sched = computeScheduleMs(floatPts, speedPxPerSec)
+
+    if usePen:
+      var penSamples = newSeqOfCap[PenSample](pixPts.len)
+      let denom = float64(max(1, pixPts.len - 1))
+      for i, p in pixPts:
+        let u = float64(i) / denom
+        let pres = int32(round(float64(pressureStart) + (float64(pressureEnd) - float64(pressureStart)) * u))
+        penSamples.add(PenSample(x: p.x, y: p.y, pressure: pres, tiltX: tiltX, tiltY: tiltY))
+      let pRes = injectPenStroke(penSamples, sched, cancelCheck)
+      totalPoints += pRes.pointsSent
+      if not pRes.ok:
+        aborted = if pRes.errorMsg.len > 0: pRes.errorMsg else: "pen_inject_failed"
+        break
+      inc drawn
+    else:
+      moveCursorWithRect(pixPts[0].x, pixPts[0].y, vRect, nocoalesce = false)
+      var pt0 = windef.POINT(x: LONG(pixPts[0].x), y: LONG(pixPts[0].y))
+      let targetHwnd = if syncEvery > 0: WindowFromPoint(pt0) else: HWND(0)
+      if syncEvery > 0:
+        let w = syncWindowMessageLoop(targetHwnd, 400)
+        if w > maxSync: maxSync = w
+      sleep(max(4, downSettleMs))
+
+      var buttonHeld = false
+      try:
+        var downIn = @[makeMouseInput(0, 0, 0, downFlag)]
+        sendInputs(downIn)
+        buttonHeld = true
+        inc totalPoints
+        if downSettleMs > 0:
+          sleep(downSettleMs)
+
+        let tStroke = getMonoTime()
+        var stallOffsetMs = 0.0
+        for i in 1 ..< pixPts.len:
+          if cancelCheck != nil and cancelCheck():
+            aborted = "cancelled_or_failsafe"
+            break
+          let targetMs = sched[i] + stallOffsetMs
+          var elapsedMs = float64((getMonoTime() - tStroke).inMicroseconds) / 1000.0
+          while targetMs - elapsedMs >= 1.5:
+            sleep(1)
+            elapsedMs = float64((getMonoTime() - tStroke).inMicroseconds) / 1000.0
+          moveCursorWithRect(pixPts[i].x, pixPts[i].y, vRect, nocoalesce = nocoalesce)
+          inc totalPoints
+
+          if syncEvery > 0 and (i mod syncEvery) == 0:
+            let w = syncWindowMessageLoop(targetHwnd, 500)
+            if w > maxSync: maxSync = w
+            if w >= 10:
+              stallOffsetMs += float64(w)
+
+          if takeoverThresholdPx > 0 and i >= 3 and (i mod 8) == 0:
+            let cur = getCursorPosPhysical()
+            if hypot(float64(cur.x - pixPts[i].x), float64(cur.y - pixPts[i].y)) > float64(takeoverThresholdPx):
+              aborted = "human_override"
+              break
+
+        if upSettleMs > 0 and aborted.len == 0:
+          sleep(upSettleMs)
+      finally:
+        if buttonHeld:
+          try:
+            var upIn = @[makeMouseInput(0, 0, 0, upFlag)]
+            sendInputs(upIn)
+          except OSError:
+            discard
+      if aborted.len > 0:
+        break
+      inc drawn
+
+    if sIdx + 1 < polylines.len and strokeGapMs > 0:
+      sleep(strokeGapMs)
+
+  StrokeExecResult(
+    strokesDrawn: drawn,
+    pointsSent: totalPoints,
+    elapsedMs: int((getMonoTime() - tAll).inMilliseconds),
+    maxSyncWaitMs: int(maxSync),
+    endActual: getCursorPosPhysical(),
+    abortedReason: aborted,
+    backendUsed: usedBackend
+  )
+
+proc scrollAt*(x, y: int32, deltaY: int32 = 0, deltaX: int32 = 0, modifiers: openArray[string] = []) =
+  let heldMods = pressModifiers(modifiers)
+  defer: releaseModifiers(heldMods)
   moveCursor(x, y)
   sleep(10)
   var inputs: seq[INPUT] = @[]
