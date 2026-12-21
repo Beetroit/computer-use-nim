@@ -183,7 +183,7 @@ proc registerScreenTools*(mcp: McpServer, st: AppState) =
 
   mcp.registerTool(
     "drag",
-    "Drag mouse from (x1, y1) to (x2, y2).",
+    "Drag mouse from (x1, y1) to (x2, y2) with hold settle, SM_CXDRAG breakaway step, and smooth interpolation. Do not pre-click the same pixel <500ms before dragging or Windows treats it as a double-click.",
     %*{
       "type": "object",
       "required": ["x1", "y1", "x2", "y2"],
@@ -193,7 +193,9 @@ proc registerScreenTools*(mcp: McpServer, st: AppState) =
         "x2": {"type": "integer"},
         "y2": {"type": "integer"},
         "button": {"type": "string", "enum": ["left", "right", "middle"]},
-        "duration_ms": {"type": "integer"},
+        "duration_ms": {"type": "integer", "minimum": 0},
+        "steps": {"type": "integer", "minimum": 0},
+        "hold_ms": {"type": "integer", "minimum": 0},
         "return_screenshot": {"type": "boolean", "default": true}
       }
     },
@@ -204,13 +206,26 @@ proc registerScreenTools*(mcp: McpServer, st: AppState) =
       let x2 = int32(args["x2"].getInt())
       let y2 = int32(args["y2"].getInt())
       let btn = args.getStrOr("button", "left")
-      let dur = args.getIntOr("duration_ms", 200)
+      let dur = args.getIntOr("duration_ms", 300)
+      let steps = args.getIntOr("steps", 0)
+      let holdMs = args.getIntOr("hold_ms", 60)
+      var dr: DragResult
       {.gcsafe.}:
         withLock st.desktopLock:
           st.failsafe.checkAndGuard()
           ensureLockedForegroundLocked(st)
-          dragBetween(x1, y1, x2, y2, btn, steps = 12, durationMs = dur)
+          dr = dragBetweenDetailed(x1, y1, x2, y2, btn, steps = steps, durationMs = dur, holdMs = holdMs)
           result = maybeSettleAndCaptureLocked(st, args, some(wctypes.Point(x: x2, y: y2)), defaultReturnShot = true)
+          if result.content.len > 0 and result.content[0].kind == mcText:
+            var meta = parseJson(result.content[0].text)
+            meta["drag"] = %*{
+              "start_actual": [dr.startActual.x, dr.startActual.y],
+              "end_actual": [dr.endActual.x, dr.endActual.y],
+              "steps_sent": dr.stepsSent,
+              "elapsed_ms": dr.elapsedMs,
+              "max_sync_wait_ms": dr.maxSyncWaitMs
+            }
+            result.content[0] = textContent($meta)
       st.audit.record("client", "drag", "ok", int((epochTime() - t0) * 1000.0), args),
     requiredScopes = ["input"]
   )

@@ -1,9 +1,9 @@
 ## DPI-aware Win32 SendInput layer (mouse, wheel, scan-code keyboard with Unicode fallback)
 ## and Unicode clipboard get/set with retry.
 
-import std/[os, strutils, tables]
+import std/[math, monotimes, os, strutils, tables, times]
 import winim/lean
-import winim/inc/[winuser, objbase]
+import winim/inc/[winuser, objbase, mmsystem]
 import nim_wincap/types as wctypes
 import nim_winuia/com as uiacom
 
@@ -76,14 +76,22 @@ proc parseKeyChord*(chord: string): seq[int32] {.gcsafe.} =
   if result.len == 0:
     raise newException(ValueError, "Empty key chord: " & chord)
 
+type
+  DragResult* = object
+    startActual*: tuple[x: int32, y: int32]
+    endActual*: tuple[x: int32, y: int32]
+    stepsSent*: int
+    elapsedMs*: int
+    maxSyncWaitMs*: int
+
 proc toAbsVirtualCoord*(x, y: int32, virtualRect: wctypes.Rect): tuple[ax: int32, ay: int32] =
-  let vw = max(1'i32, virtualRect.width - 1)
-  let vh = max(1'i32, virtualRect.height - 1)
-  let nx = clamp(x - virtualRect.left, 0'i32, vw)
-  let ny = clamp(y - virtualRect.top, 0'i32, vh)
+  let vw = max(1'i64, int64(virtualRect.width) - 1'i64)
+  let vh = max(1'i64, int64(virtualRect.height) - 1'i64)
+  let nx = clamp(int64(x) - int64(virtualRect.left), 0'i64, vw)
+  let ny = clamp(int64(y) - int64(virtualRect.top), 0'i64, vh)
   (
-    ax: int32((int64(nx) * 65535'i64) div int64(vw)),
-    ay: int32((int64(ny) * 65535'i64) div int64(vh))
+    ax: int32((nx * 65535'i64 + (vw div 2'i64)) div vw),
+    ay: int32((ny * 65535'i64 + (vh div 2'i64)) div vh)
   )
 
 proc virtualScreenRect*(): wctypes.Rect =
@@ -154,7 +162,43 @@ proc clickAt*(x, y: int32, button: string = "left", doubleClick: bool = false) =
     if i + 1 < reps:
       sleep(35)
 
-proc dragBetween*(x1, y1, x2, y2: int32, button: string = "left", steps: int = 12, durationMs: int = 200) =
+proc computeDragSteps*(x1, y1, x2, y2: int32, durationMs: int, requestedSteps: int = 0): int =
+  ## Return step count for drag interpolation (adaptive when requestedSteps <= 0).
+  if requestedSteps > 0:
+    return requestedSteps
+  let dx = float(x2 - x1)
+  let dy = float(y2 - y1)
+  let dist = hypot(dx, dy)
+  if dist < 1.0:
+    return 1
+  let byDist = int(ceil(dist / 20.0))
+  let byTime = max(1, durationMs div 15)
+  clamp(max(byDist, byTime), 12, 120)
+
+proc getCursorPosPhysical(): tuple[x: int32, y: int32] =
+  var pt: windef.POINT
+  if GetCursorPos(addr pt) != 0:
+    return (int32(pt.x), int32(pt.y))
+  (0'i32, 0'i32)
+
+proc syncWindowMessageLoop(hw: HWND, timeoutMs: UINT = 500): int64 =
+  ## Wait for the target window's UI thread to flush queued input/layout work
+  ## (returns in ~0 ms on responsive apps; pauses automatically during stalls like Excel ribbon switches).
+  if hw == 0 or IsWindow(hw) == 0:
+    return 0
+  let t0 = getMonoTime()
+  var res: DWORD_PTR = 0
+  discard SendMessageTimeoutW(hw, WM_NULL, 0, 0, DWORD(SMTO_ABORTIFHUNG or SMTO_BLOCK), timeoutMs, addr res)
+  (getMonoTime() - t0).inMilliseconds
+
+proc dragBetweenDetailed*(x1, y1, x2, y2: int32, button: string = "left",
+                          steps: int = 0, durationMs: int = 300,
+                          hoverSettleMs: int = 20, holdMs: int = 60,
+                          releaseDelayMs: int = 40): DragResult =
+  ## Perform a robust cross-app drag:
+  ## move -> WM_NULL sync -> hover settle -> button down -> WM_NULL sync -> hold settle ->
+  ## 1 px SM_CXDRAG micro-ramp -> 1 ms-timer smoothstep interpolation with early/periodic
+  ## WM_NULL sync (excluding UI-stall time from pacing) -> WM_NULL sync -> end settle -> button up.
   let b = button.toLowerAscii()
   let (downFlag, upFlag) =
     case b
@@ -162,20 +206,126 @@ proc dragBetween*(x1, y1, x2, y2: int32, button: string = "left", steps: int = 1
     of "right": (DWORD(MOUSEEVENTF_RIGHTDOWN), DWORD(MOUSEEVENTF_RIGHTUP))
     of "middle": (DWORD(MOUSEEVENTF_MIDDLEDOWN), DWORD(MOUSEEVENTF_MIDDLEUP))
     else: raise newException(ValueError, "Invalid mouse button: " & button)
+
+  discard timeBeginPeriod(1)
+  defer: discard timeEndPeriod(1)
+
+  let tStart = getMonoTime()
+  var maxSync: int64 = 0
+  template trackSync(hw: HWND, timeoutMs: UINT): int64 =
+    let w = syncWindowMessageLoop(hw, timeoutMs)
+    if w > maxSync: maxSync = w
+    w
+
   moveCursor(x1, y1)
-  sleep(15)
+  var pt0: windef.POINT
+  pt0.x = LONG(x1)
+  pt0.y = LONG(y1)
+  let targetHwnd = WindowFromPoint(pt0)
+  discard trackSync(targetHwnd, 400)
+  if hoverSettleMs > 0:
+    sleep(hoverSettleMs)
+  let startActual = getCursorPosPhysical()
+
   var downIn = @[makeMouseInput(0, 0, 0, downFlag)]
   sendInputs(downIn)
-  let n = max(1, steps)
-  let stepSleep = max(0, durationMs div n)
-  for i in 1 .. n:
-    let tx = x1 + int32(((x2 - x1) * i) div n)
-    let ty = y1 + int32(((y2 - y1) * i) div n)
-    moveCursor(tx, ty)
-    if stepSleep > 0:
-      sleep(stepSleep)
+  discard trackSync(targetHwnd, 600)
+  if holdMs > 0:
+    sleep(holdMs)
+
+  let dx = float(x2 - x1)
+  let dy = float(y2 - y1)
+  let dist = hypot(dx, dy)
+  var curX = x1
+  var curY = y1
+  var sent = 0
+
+  if dist > 0.5:
+    # Step 1px at a time past SM_CXDRAG/SM_CYDRAG so apps that latch drag origin on threshold
+    # crossing never drop a large initial jump.
+    let dragThr = int(max(4'i32, max(GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)))) + 2
+    let rampMax = min(dragThr, int(dist))
+    for p in 1 .. rampMax:
+      let tx = x1 + int32(round((dx / dist) * float(p)))
+      let ty = y1 + int32(round((dy / dist) * float(p)))
+      if tx != curX or ty != curY:
+        moveCursor(tx, ty)
+        curX = tx
+        curY = ty
+        inc sent
+        sleep(8)
+    discard trackSync(targetHwnd, 600)
+
+    let startMoveX = float(curX)
+    let startMoveY = float(curY)
+    let remDx = float(x2) - startMoveX
+    let remDy = float(y2) - startMoveY
+
+    if durationMs <= 0 or steps > 0:
+      let totalSteps = computeDragSteps(curX, curY, x2, y2, durationMs, steps)
+      let stepSleep = if durationMs > 0: max(0, durationMs div totalSteps) else: 0
+      for i in 1 .. totalSteps:
+        let u = float(i) / float(totalSteps)
+        let frac = u * u * (3.0 - 2.0 * u)
+        let tx = int32(round(startMoveX + remDx * frac))
+        let ty = int32(round(startMoveY + remDy * frac))
+        if tx != curX or ty != curY:
+          moveCursor(tx, ty)
+          curX = tx
+          curY = ty
+          inc sent
+        if i <= 4 or (i mod 4) == 0:
+          discard trackSync(targetHwnd, 600)
+        if stepSleep > 0:
+          sleep(stepSleep)
+    else:
+      const StepMs = 8
+      let totalSteps = max(1, durationMs div StepMs)
+      var tMoveStart = getMonoTime()
+      var elapsedBase: int64 = 0
+      for i in 1 .. totalSteps:
+        let u = float(i) / float(totalSteps)
+        let frac = u * u * (3.0 - 2.0 * u)
+        let tx = int32(round(startMoveX + remDx * frac))
+        let ty = int32(round(startMoveY + remDy * frac))
+        if tx != curX or ty != curY:
+          moveCursor(tx, ty)
+          curX = tx
+          curY = ty
+          inc sent
+        if i <= 4 or (i mod 4) == 0:
+          let waited = trackSync(targetHwnd, 600)
+          if waited >= 10:
+            # Exclude UI-stall time from pacing clock so remaining moves don't burst at once.
+            elapsedBase = int64(i * StepMs)
+            tMoveStart = getMonoTime()
+        let targetMs = int64(i * StepMs) - elapsedBase
+        let elapsedMoveMs = (getMonoTime() - tMoveStart).inMilliseconds
+        if targetMs > elapsedMoveMs:
+          sleep(int(targetMs - elapsedMoveMs))
+
+    if curX != x2 or curY != y2:
+      moveCursor(x2, y2)
+      inc sent
+
+  discard trackSync(targetHwnd, 600)
+  if releaseDelayMs > 0:
+    sleep(releaseDelayMs)
+  let endActual = getCursorPosPhysical()
   var upIn = @[makeMouseInput(0, 0, 0, upFlag)]
   sendInputs(upIn)
+  discard trackSync(targetHwnd, 400)
+
+  DragResult(
+    startActual: startActual,
+    endActual: endActual,
+    stepsSent: sent,
+    elapsedMs: int((getMonoTime() - tStart).inMilliseconds),
+    maxSyncWaitMs: int(maxSync)
+  )
+
+proc dragBetween*(x1, y1, x2, y2: int32, button: string = "left", steps: int = 0, durationMs: int = 300) =
+  discard dragBetweenDetailed(x1, y1, x2, y2, button, steps = steps, durationMs = durationMs)
 
 proc scrollAt*(x, y: int32, deltaY: int32 = 0, deltaX: int32 = 0) =
   moveCursor(x, y)
