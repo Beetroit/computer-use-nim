@@ -297,7 +297,10 @@ proc registerScreenTools*(mcp: McpServer, st: AppState) =
         "epsilon": {"type": "number", "minimum": 0.25, "default": 1.5},
         "max_contours": {"type": "integer", "minimum": 1, "default": 120},
         "max_width": {"type": "integer", "minimum": 0, "default": 0},
-        "absolute_coords": {"type": "boolean", "default": true}
+        "absolute_coords": {"type": "boolean", "default": true},
+        "blur": {"type": "boolean", "default": true},
+        "bridge_gap_px": {"type": "number", "minimum": 0, "maximum": 20, "default": 4.5},
+        "skip_borders": {"type": "boolean", "default": true}
       }
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
@@ -310,6 +313,9 @@ proc registerScreenTools*(mcp: McpServer, st: AppState) =
       let maxContours = max(1, args.getIntOr("max_contours", 120))
       let maxW = max(0, args.getIntOr("max_width", 0))
       let absCoords = args.getBoolOr("absolute_coords", true)
+      let doBlur = args.getBoolOr("blur", true)
+      let bridgeGap = max(0.0, args.getFloatOr("bridge_gap_px", 4.5))
+      let skipBorders = args.getBoolOr("skip_borders", true)
       var res: ContourResult
       var region: wctypes.Rect
       {.gcsafe.}:
@@ -325,7 +331,8 @@ proc registerScreenTools*(mcp: McpServer, st: AppState) =
               raw
           res = extractContours(frame, mode = mode, threshold = thr, invert = invert,
                                 minLen = minLen, epsilon = eps, maxContours = maxContours,
-                                absoluteCoords = absCoords)
+                                absoluteCoords = absCoords, blur = doBlur,
+                                bridgeGapPx = bridgeGap, skipBorders = skipBorders)
       var pathsArr = newJArray()
       for p in res.svgPaths:
         pathsArr.add(%p)

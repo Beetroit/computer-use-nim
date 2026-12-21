@@ -160,6 +160,35 @@ suite "path_engine & contours":
     let edgeRes = extractContours(f, mode = cmEdges, minLen = 20, epsilon = 1.5, absoluteCoords = false)
     check edgeRes.svgPaths.len >= 1
     check edgeRes.rawEdgePixels > 100
+    # Continuous blurred sub-pixel NMS + gap-bridging should keep the circle intact in 1 dominant contour
+    check edgeRes.polylines[0].points.len >= 10
+
+  test "contour extractor skips image border strips and sorts by arc length":
+    var f = makeCanvasFrame(200, 200)
+    # Draw border line along top edge (y=1) that must be filtered out
+    for x in 1 ..< 199:
+      setBlackPixel(f, x, 1)
+    # Draw a short diagonal line (len ~42) and a long diagonal line (len ~140)
+    for k in 0 .. 30:
+      setBlackPixel(f, 30 + k, 40 + k)
+      setBlackPixel(f, 30 + k, 41 + k)
+    for k in 0 .. 100:
+      setBlackPixel(f, 50 + k, 80 + k)
+      setBlackPixel(f, 50 + k, 81 + k)
+    let res = extractContours(f, mode = cmEdges, minLen = 15, epsilon = 1.0,
+                              absoluteCoords = false, skipBorders = true)
+    check res.polylines.len >= 2
+    # Border strip at y=1 must not appear
+    for pl in res.polylines:
+      var maxY = 0.0
+      for p in pl.points:
+        if p.y > maxY: maxY = p.y
+      check maxY >= 6.0
+    # Longest contour comes first (sum arc length because a 2px line forms a closed perimeter loop)
+    var firstLen = 0.0
+    for i in 1 ..< res.polylines[0].points.len:
+      firstLen += dist(res.polylines[0].points[i - 1], res.polylines[0].points[i])
+    check firstLen > 200.0
 
   test "1:1 physical pixel bijectivity across dual-monitor virtual desktop":
     enableDpiAwareness()

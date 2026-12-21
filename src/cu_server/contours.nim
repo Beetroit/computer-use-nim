@@ -1,8 +1,10 @@
 ## Pure-Nim contour & edge extractor for turning captured screen regions into
 ## simplified polylines / SVG `d` paths ready for `draw_path`.
 ## Modes:
-##   - "edges": 3x3 Sobel gradient magnitude + non-maximum suppression + auto threshold (default)
-##   - "threshold": grayscale dark-ink threshold (good for line art / sketches / silhouettes)
+##   - "edges": 5x5 separable Gaussian blur -> Sobel -> bilinear sub-pixel NMS ->
+##              8-connected hysteresis -> chain trace -> endpoint gap-bridging ->
+##              arc-length sort -> RDP simplification (default)
+##   - "threshold": Otsu grayscale dark-ink boundary tracing (good for line art/silhouettes)
 
 import std/[algorithm, math, strutils]
 import nim_wincap/types as wctypes
@@ -23,6 +25,11 @@ type
     height*: int
     originLeft*: int32
     originTop*: int32
+
+const N8: array[8, tuple[dx, dy: int]] = [
+  (1, 0), (1, 1), (0, 1), (-1, 1),
+  (-1, 0), (-1, -1), (0, -1), (1, -1)
+]
 
 proc rdpRec(pts: openArray[PointF], i0, i1: int, eps: float64, keep: var seq[bool]) =
   if i1 <= i0 + 1:
@@ -54,20 +61,44 @@ proc simplifyRdp*(pts: openArray[PointF], epsilon: float64 = 1.5): seq[PointF] =
     if keep[i]:
       result.add(pts[i])
 
-proc toGray(frame: wctypes.Frame): seq[uint8] =
+proc polyArcLength(pts: openArray[PointF]): float64 =
+  for i in 1 ..< pts.len:
+    result += dist(pts[i - 1], pts[i])
+
+proc toGrayFloat(frame: wctypes.Frame): seq[float32] =
   let n = frame.width * frame.height
-  result = newSeq[uint8](n)
+  result = newSeq[float32](n)
   for i in 0 ..< n:
     let off = i * 4
-    let b = int(frame.bgra[off])
-    let g = int(frame.bgra[off + 1])
-    let r = int(frame.bgra[off + 2])
-    result[i] = uint8((r * 77 + g * 150 + b * 29) shr 8)
+    let b = float32(frame.bgra[off])
+    let g = float32(frame.bgra[off + 1])
+    let r = float32(frame.bgra[off + 2])
+    result[i] = r * 0.299'f32 + g * 0.587'f32 + b * 0.114'f32
 
-proc otsuThreshold(gray: openArray[uint8]): int =
+proc gaussBlur5(src: seq[float32], w, h: int): seq[float32] =
+  ## Separable 5x5 Gaussian smoothing ([1, 4, 6, 4, 1] / 16) to suppress JPEG/texture noise.
+  const K = [1.0'f32, 4.0'f32, 6.0'f32, 4.0'f32, 1.0'f32]
+  var tmp = newSeq[float32](w * h)
+  for y in 0 ..< h:
+    let row = y * w
+    for x in 0 ..< w:
+      var s = 0.0'f32
+      for i in -2 .. 2:
+        s += src[row + clamp(x + i, 0, w - 1)] * K[i + 2]
+      tmp[row + x] = s * 0.0625'f32
+  result = newSeq[float32](w * h)
+  for y in 0 ..< h:
+    let row = y * w
+    for x in 0 ..< w:
+      var s = 0.0'f32
+      for i in -2 .. 2:
+        s += tmp[clamp(y + i, 0, h - 1) * w + x] * K[i + 2]
+      result[row + x] = s * 0.0625'f32
+
+proc otsuThreshold(gray: openArray[float32]): int =
   var hist: array[256, int]
   for v in gray:
-    inc hist[int(v)]
+    inc hist[clamp(int(v), 0, 255)]
   let total = gray.len
   if total == 0:
     return 128
@@ -92,118 +123,108 @@ proc otsuThreshold(gray: openArray[uint8]): int =
       bestT = t
   bestT
 
-proc buildEdgeMask(gray: openArray[uint8], w, h: int, threshold: int): tuple[mask: seq[uint8], thrUsed: int, count: int] =
+proc buildEdgeMask(grayIn: seq[float32], w, h: int, threshold: int,
+                   useBlur: bool): tuple[mask: seq[uint8], thrUsed: int, count: int] =
   let n = w * h
+  let gray = if useBlur and w >= 5 and h >= 5: gaussBlur5(grayIn, w, h) else: grayIn
   var mag = newSeq[float32](n)
-  var dir = newSeq[uint8](n) # 0=H, 1=45, 2=V, 3=135
+  var gxBuf = newSeq[float32](n)
+  var gyBuf = newSeq[float32](n)
+  if w >= 3 and h >= 3:
+    for y in 1 ..< (h - 1):
+      let row = y * w
+      for x in 1 ..< (w - 1):
+        let idx = row + x
+        let gx = -gray[idx - w - 1] + gray[idx - w + 1] -
+                 2.0'f32 * gray[idx - 1] + 2.0'f32 * gray[idx + 1] -
+                 gray[idx + w - 1] + gray[idx + w + 1]
+        let gy = -gray[idx - w - 1] - 2.0'f32 * gray[idx - w] - gray[idx - w + 1] +
+                 gray[idx + w - 1] + 2.0'f32 * gray[idx + w] + gray[idx + w + 1]
+        gxBuf[idx] = gx
+        gyBuf[idx] = gy
+        mag[idx] = hypot(gx, gy)
+
+  # Bilinear sub-pixel NMS along exact gradient normal (preserves diagonal curves cleanly)
+  var nms = newSeq[float32](n)
   var mags: seq[float32] = @[]
   if w >= 3 and h >= 3:
     for y in 1 ..< (h - 1):
       let row = y * w
       for x in 1 ..< (w - 1):
         let idx = row + x
-        let tl = float32(gray[idx - w - 1])
-        let tc = float32(gray[idx - w])
-        let tr = float32(gray[idx - w + 1])
-        let ml = float32(gray[idx - 1])
-        let mr = float32(gray[idx + 1])
-        let bl = float32(gray[idx + w - 1])
-        let bc = float32(gray[idx + w])
-        let br = float32(gray[idx + w + 1])
-        let gx = -tl + tr - 2.0'f32 * ml + 2.0'f32 * mr - bl + br
-        let gy = -tl - 2.0'f32 * tc - tr + bl + 2.0'f32 * bc + br
-        let m = hypot(gx, gy)
-        mag[idx] = m
-        if m > 12.0'f32:
-          var deg = radToDeg(arctan2(gy, gx))
-          if deg < 0.0: deg += 180.0
-          if deg < 22.5 or deg >= 157.5: dir[idx] = 0
-          elif deg < 67.5: dir[idx] = 1
-          elif deg < 112.5: dir[idx] = 2
-          else: dir[idx] = 3
-
-  # Non-maximum suppression
-  var nms = newSeq[float32](n)
-  for y in 1 ..< (h - 1):
-    let row = y * w
-    for x in 1 ..< (w - 1):
-      let idx = row + x
-      let m = mag[idx]
-      if m <= 1.0'f32: continue
-      var a = 0.0'f32
-      var b = 0.0'f32
-      case dir[idx]
-      of 0:
-        a = mag[idx - 1]; b = mag[idx + 1]
-      of 1:
-        a = mag[idx - w + 1]; b = mag[idx + w - 1]
-      of 2:
-        a = mag[idx - w]; b = mag[idx + w]
-      else:
-        a = mag[idx - w - 1]; b = mag[idx + w + 1]
-      if m >= a and m >= b:
-        nms[idx] = m
-        if threshold <= 0 and m > 12.0'f32:
-          mags.add(m)
+        let m = mag[idx]
+        if m < 8.0'f32: continue
+        let ux = gxBuf[idx] / m
+        let uy = gyBuf[idx] / m
+        template sampleBilin(fx, fy: float32): float32 =
+          let x0 = clamp(int(floor(fx)), 0, w - 1)
+          let y0 = clamp(int(floor(fy)), 0, h - 1)
+          let x1 = min(x0 + 1, w - 1)
+          let y1 = min(y0 + 1, h - 1)
+          let ax = fx - float32(x0)
+          let ay = fy - float32(y0)
+          let v00 = mag[y0 * w + x0]
+          let v10 = mag[y0 * w + x1]
+          let v01 = mag[y1 * w + x0]
+          let v11 = mag[y1 * w + x1]
+          (v00 * (1.0'f32 - ax) + v10 * ax) * (1.0'f32 - ay) +
+          (v01 * (1.0'f32 - ax) + v11 * ax) * ay
+        let m1 = sampleBilin(float32(x) + ux, float32(y) + uy)
+        let m2 = sampleBilin(float32(x) - ux, float32(y) - uy)
+        if m >= m1 and m >= m2:
+          nms[idx] = m
+          if threshold <= 0 and m > 10.0'f32:
+            mags.add(m)
 
   var thr = threshold
   if thr <= 0:
     if mags.len > 0:
       mags.sort()
       let pIdx = min(mags.len - 1, int(float64(mags.len) * 0.72))
-      thr = max(35, min(220, int(mags[pIdx])))
+      thr = max(28, min(180, int(mags[pIdx])))
     else:
-      thr = 80
+      thr = 45
 
   var mask = newSeq[uint8](n)
+  var stack: seq[int] = @[]
   var cnt = 0
-  let tLow = float32(thr) * 0.5'f32
   let tHigh = float32(thr)
+  let tLow = tHigh * 0.45'f32
   for i in 0 ..< n:
     if nms[i] >= tHigh:
       mask[i] = 2'u8
       inc cnt
+      stack.add(i)
     elif nms[i] >= tLow:
       mask[i] = 1'u8
 
-  # One-pass hysteresis promotion of weak pixels touching strong pixels
-  if w >= 3 and h >= 3:
-    var stack: seq[int] = @[]
-    for y in 1 ..< (h - 1):
-      let row = y * w
-      for x in 1 ..< (w - 1):
-        let idx = row + x
-        if mask[idx] == 2'u8:
-          stack.add(idx)
-    while stack.len > 0:
-      let idx = stack.pop()
-      let x = idx mod w
-      let y = idx div w
-      for dy in -1 .. 1:
-        let ny = y + dy
-        if ny < 0 or ny >= h: continue
-        for dx in -1 .. 1:
-          if dx == 0 and dy == 0: continue
-          let nx = x + dx
-          if nx < 0 or nx >= w: continue
-          let nIdx = ny * w + nx
-          if mask[nIdx] == 1'u8:
-            mask[nIdx] = 2'u8
-            inc cnt
-            stack.add(nIdx)
+  # Full 8-connected hysteresis promotion of weak edges linked to strong edges
+  while stack.len > 0:
+    let idx = stack.pop()
+    let x = idx mod w
+    let y = idx div w
+    for d in N8:
+      let nx = x + d.dx
+      let ny = y + d.dy
+      if nx >= 0 and nx < w and ny >= 0 and ny < h:
+        let nIdx = ny * w + nx
+        if mask[nIdx] == 1'u8:
+          mask[nIdx] = 2'u8
+          inc cnt
+          stack.add(nIdx)
 
   for i in 0 ..< n:
     mask[i] = if mask[i] == 2'u8: 1'u8 else: 0'u8
   (mask, thr, cnt)
 
-proc buildThresholdMask(gray: openArray[uint8], w, h: int, threshold: int, invert: bool): tuple[mask: seq[uint8], thrUsed: int, count: int] =
+proc buildThresholdMask(gray: openArray[float32], w, h: int, threshold: int,
+                        invert: bool): tuple[mask: seq[uint8], thrUsed: int, count: int] =
   let thr = if threshold <= 0: otsuThreshold(gray) else: clamp(threshold, 1, 254)
   var bin = newSeq[uint8](w * h)
   for i in 0 ..< bin.len:
     let dark = int(gray[i]) <= thr
     bin[i] = if (dark and not invert) or ((not dark) and invert): 1'u8 else: 0'u8
 
-  # Extract 4-connected boundary pixels of the binary mask
   var mask = newSeq[uint8](w * h)
   var cnt = 0
   for y in 0 ..< h:
@@ -218,11 +239,6 @@ proc buildThresholdMask(gray: openArray[uint8], w, h: int, threshold: int, inver
         inc cnt
   (mask, thr, cnt)
 
-const N8: array[8, tuple[dx, dy: int]] = [
-  (1, 0), (1, 1), (0, 1), (-1, 1),
-  (-1, 0), (-1, -1), (0, -1), (1, -1)
-]
-
 proc neighborCountAt(mask: openArray[uint8], w, h, x, y: int): int =
   for d in N8:
     let nx = x + d.dx
@@ -231,15 +247,14 @@ proc neighborCountAt(mask: openArray[uint8], w, h, x, y: int): int =
       if mask[ny * w + nx] != 0'u8:
         inc result
 
-proc traceFromAt(mask: openArray[uint8], visited: var seq[uint8], w, h, sx, sy: int,
-                 scaleX, scaleY, offsetX, offsetY: float64): seq[PointF] =
+proc traceFromAt(mask: openArray[uint8], visited: var seq[uint8], w, h, sx, sy: int): seq[PointF] =
   var x = sx
   var y = sy
   var prevDx = 0
   var prevDy = 0
   while true:
     visited[y * w + x] = 1'u8
-    result.add(pt(offsetX + float64(x) * scaleX, offsetY + float64(y) * scaleY))
+    result.add(pt(float64(x), float64(y)))
     var bestX = -1
     var bestY = -1
     var bestScore = -1000
@@ -263,10 +278,66 @@ proc traceFromAt(mask: openArray[uint8], visited: var seq[uint8], w, h, sx, sy: 
     x = bestX
     y = bestY
 
+proc bridgeEndpoints(chainsIn: seq[seq[PointF]], maxGapPx: float64): seq[seq[PointF]] =
+  ## Greedily stitch open chain endpoints separated by <= maxGapPx (in frame-pixel space).
+  result = chainsIn
+  if maxGapPx <= 0.0 or result.len < 2:
+    return
+  var changed = true
+  while changed:
+    changed = false
+    var i = 0
+    while i < result.len:
+      var bestJ = -1
+      var bestMode = 0 # 0: a1-b0, 1: a1-b1, 2: a0-b0, 3: a0-b1
+      var bestD = maxGapPx
+      let pa0 = result[i][0]
+      let pa1 = result[i][^1]
+      for j in (i + 1) ..< result.len:
+        let pb0 = result[j][0]
+        let pb1 = result[j][^1]
+        for mode, d in [dist(pa1, pb0), dist(pa1, pb1), dist(pa0, pb0), dist(pa0, pb1)]:
+          if d < bestD:
+            bestD = d
+            bestJ = j
+            bestMode = mode
+      if bestJ >= 0:
+        var b = move(result[bestJ])
+        result.delete(bestJ)
+        case bestMode
+        of 0:
+          result[i].add(b)
+        of 1:
+          b.reverse()
+          result[i].add(b)
+        of 2:
+          result[i].reverse()
+          result[i].add(b)
+        else:
+          b.add(result[i])
+          result[i] = move(b)
+        changed = true
+      else:
+        inc i
+
+proc isBorderStrip(pts: openArray[PointF], w, h: int, margin: float64 = 6.0): bool =
+  var minX = 1e18
+  var maxX = -1e18
+  var minY = 1e18
+  var maxY = -1e18
+  for p in pts:
+    if p.x < minX: minX = p.x
+    if p.x > maxX: maxX = p.x
+    if p.y < minY: minY = p.y
+    if p.y > maxY: maxY = p.y
+  maxX < margin or minX > float64(w) - margin or
+  maxY < margin or minY > float64(h) - margin
+
 proc traceContours(mask: openArray[uint8], w, h: int, minLen: int, epsilon: float64,
-                   maxContours: int, scaleX, scaleY: float64, offsetX, offsetY: float64): seq[Polyline] =
+                   maxContours: int, scaleX, scaleY, offsetX, offsetY: float64,
+                   bridgeGapPx: float64, skipBorders: bool): seq[Polyline] =
   var visited = newSeq[uint8](w * h)
-  var rawPolys: seq[Polyline] = @[]
+  var rawChains: seq[seq[PointF]] = @[]
   # Pass 1: endpoints (1 neighbor) first for clean open strokes
   for pass in 0 .. 1:
     for y in 0 ..< h:
@@ -274,20 +345,44 @@ proc traceContours(mask: openArray[uint8], w, h: int, minLen: int, epsilon: floa
         let idx = y * w + x
         if mask[idx] == 0'u8 or visited[idx] != 0'u8: continue
         if pass == 0 and neighborCountAt(mask, w, h, x, y) != 1: continue
-        let chain = traceFromAt(mask, visited, w, h, x, y, scaleX, scaleY, offsetX, offsetY)
-        if chain.len >= minLen:
-          let closed = chain.len >= 6 and dist(chain[0], chain[^1]) <= max(2.5, max(scaleX, scaleY) * 2.5)
-          var simp = simplifyRdp(chain, epsilon)
-          if closed and simp.len >= 3 and dist(simp[0], simp[^1]) > 0.5:
-            simp.add(simp[0])
-          if simp.len >= 2:
-            rawPolys.add(Polyline(points: simp, closed: closed))
+        let chain = traceFromAt(mask, visited, w, h, x, y)
+        if chain.len >= max(3, min(minLen, 8)):
+          rawChains.add(chain)
 
-  # Sort longest first so maxContours keeps the most important shapes
-  rawPolys.sort(proc(a, b: Polyline): int = cmp(b.points.len, a.points.len))
-  if maxContours > 0 and rawPolys.len > maxContours:
-    rawPolys.setLen(maxContours)
-  rawPolys
+  let merged =
+    if bridgeGapPx > 0.0: bridgeEndpoints(move(rawChains), bridgeGapPx)
+    else: move(rawChains)
+
+  type PolyItem = object
+    poly: Polyline
+    length: float64
+
+  let minArc = float64(max(3, minLen))
+  var items: seq[PolyItem] = @[]
+  for ch in merged:
+    if ch.len < 2: continue
+    if skipBorders and isBorderStrip(ch, w, h, 6.0):
+      continue
+    let rawLen = polyArcLength(ch)
+    if rawLen < minArc:
+      continue
+    let closedPx = ch.len >= 6 and dist(ch[0], ch[^1]) <= max(2.5, bridgeGapPx)
+    var scaled = newSeqOfCap[PointF](ch.len)
+    for p in ch:
+      scaled.add(pt(offsetX + p.x * scaleX, offsetY + p.y * scaleY))
+    var simp = simplifyRdp(scaled, epsilon)
+    if closedPx and simp.len >= 3 and dist(simp[0], simp[^1]) > 0.5:
+      simp.add(simp[0])
+    if simp.len >= 2:
+      items.add(PolyItem(poly: Polyline(points: move(simp), closed: closedPx), length: polyArcLength(scaled)))
+
+  # Sort by true arc length descending so maxContours retains major continuous shapes
+  items.sort(proc(a, b: PolyItem): int = cmp(b.length, a.length))
+  if maxContours > 0 and items.len > maxContours:
+    items.setLen(maxContours)
+  result = newSeqOfCap[Polyline](items.len)
+  for it in items:
+    result.add(it.poly)
 
 proc polylineToSvgPath*(pl: Polyline, decimals: int = 1): string =
   if pl.points.len == 0:
@@ -306,14 +401,17 @@ proc extractContours*(frame: wctypes.Frame,
                       minLen: int = 12,
                       epsilon: float64 = 1.5,
                       maxContours: int = 120,
-                      absoluteCoords: bool = true): ContourResult =
+                      absoluteCoords: bool = true,
+                      blur: bool = true,
+                      bridgeGapPx: float64 = 4.5,
+                      skipBorders: bool = true): ContourResult =
   ## Extract simplified vector contours and SVG `d` paths from a captured Frame.
   let w = frame.width
   let h = frame.height
-  let gray = toGray(frame)
+  let gray = toGrayFloat(frame)
   let (mask, thrUsed, edgeCount) =
     case mode
-    of cmEdges: buildEdgeMask(gray, w, h, threshold)
+    of cmEdges: buildEdgeMask(gray, w, h, threshold, useBlur = blur)
     of cmThreshold: buildThresholdMask(gray, w, h, threshold, invert)
 
   let scaleX = float64(max(1'i32, frame.origin.width)) / float64(max(1, w))
@@ -321,7 +419,12 @@ proc extractContours*(frame: wctypes.Frame,
   let offX = if absoluteCoords: float64(frame.origin.left) else: 0.0
   let offY = if absoluteCoords: float64(frame.origin.top) else: 0.0
 
-  let polys = traceContours(mask, w, h, max(3, minLen), max(0.25, epsilon), maxContours, scaleX, scaleY, offX, offY)
+  let polys = traceContours(
+    mask, w, h, max(3, minLen), max(0.25, epsilon), maxContours,
+    scaleX, scaleY, offX, offY,
+    bridgeGapPx = max(0.0, bridgeGapPx),
+    skipBorders = skipBorders
+  )
   var svgs = newSeqOfCap[string](polys.len)
   var totalPts = 0
   for pl in polys:
