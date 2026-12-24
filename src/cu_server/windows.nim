@@ -9,6 +9,7 @@ import nim_winuia/com as uiacom
 const
   DwmwaExtendedFrameBounds = DWORD(9)
   GaRoot = UINT(2)
+  ProcessQueryLimitedInformation = DWORD(0x1000)
 
 type
   WindowSummary* = object
@@ -63,6 +64,56 @@ proc getWindowRectPhysical*(hwnd: HWND): wctypes.Rect =
   if GetWindowRect(hwnd, addr rc) != 0:
     return wctypes.Rect(left: int32(rc.left), top: int32(rc.top), right: int32(rc.right), bottom: int32(rc.bottom))
   wctypes.Rect()
+
+proc getWindowProcessName*(hwnd: HWND): string =
+  let pid = getWindowPid(hwnd)
+  if pid <= 0:
+    return ""
+  let hProc = OpenProcess(ProcessQueryLimitedInformation, 0, DWORD(pid))
+  if hProc == 0:
+    return ""
+  defer: discard CloseHandle(hProc)
+  var buf: array[512, WCHAR]
+  var sz = DWORD(buf.len)
+  if QueryFullProcessImageNameW(hProc, 0, cast[LPWSTR](addr buf[0]), addr sz) != 0 and sz > 0:
+    let utf8Len = WideCharToMultiByte(UINT(CP_UTF8), 0, cast[LPCWCH](addr buf[0]), int32(sz), nil, 0, nil, nil)
+    if utf8Len > 0:
+      result = newString(utf8Len)
+      discard WideCharToMultiByte(UINT(CP_UTF8), 0, cast[LPCWCH](addr buf[0]), int32(sz), cast[LPSTR](addr result[0]), utf8Len, nil, nil)
+      result = extractFilename(result)
+
+proc getActiveWindowSummary*(): Option[WindowSummary] =
+  let hw = GetForegroundWindow()
+  if hw == 0 or IsWindow(hw) == 0:
+    return none(WindowSummary)
+  some(WindowSummary(
+    hwnd: cast[int64](hw),
+    pid: getWindowPid(hw),
+    title: readWindowTextUtf8(hw),
+    className: readClassNameUtf8(hw),
+    rect: getWindowRectPhysical(hw),
+    minimized: IsIconic(hw) != 0,
+    maximized: IsZoomed(hw) != 0
+  ))
+
+proc checkPrivacyBlock*(privateApps: openArray[string]): string =
+  ## Returns matched app name if foreground window matches privacy blocklist, else "".
+  if privateApps.len == 0:
+    return ""
+  let fg = GetForegroundWindow()
+  if fg == 0 or IsWindow(fg) == 0:
+    return ""
+  let titleL = readWindowTextUtf8(fg).toLowerAscii()
+  let procL = getWindowProcessName(fg).toLowerAscii()
+  for pat in privateApps:
+    let p = pat.toLowerAscii()
+    if p.len > 0 and (p in titleL or p in procL):
+      return (if procL.len > 0: procL else: titleL)
+  ""
+
+proc isUncPathServer*(path: string): bool {.inline.} =
+  let p = path.strip()
+  p.startsWith("\\\\") or p.startsWith("//") or p.toLowerAscii().startsWith("\\\\?\\unc\\")
 
 type
   EnumCtx = object
@@ -270,7 +321,10 @@ proc controlWindow*(hwnd: HWND, action: string): bool =
   of "close": PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
   else: raise newException(ValueError, "Unknown window action: " & action)
 
-proc launchApp*(target: string, args: string = "", cwd: string = ""): bool =
+proc launchApp*(target: string, args: string = "", cwd: string = "",
+                allowUncPaths: bool = false): bool =
+  if not allowUncPaths and (isUncPathServer(target) or (cwd.len > 0 and isUncPathServer(cwd))):
+    raise newException(ValueError, "UNC paths are blocked by security policy (pass --allow-unc-paths to override).")
   let tW = uiacom.toBstr(target)
   let aW = uiacom.toBstr(args)
   let dW = uiacom.toBstr(cwd)
@@ -284,11 +338,17 @@ proc launchApp*(target: string, args: string = "", cwd: string = ""): bool =
   )
   cast[int](hInst) > 32
 
-proc waitForWindow*(titleContains: string, timeoutMs: int = 5000): Option[WindowSummary] =
+type
+  WindowCancelCheck* = proc(): bool {.gcsafe.}
+
+proc waitForWindow*(titleContains: string, timeoutMs: int = 5000,
+                    cancelCheck: WindowCancelCheck = nil): Option[WindowSummary] =
   let deadline = int64(GetTickCount64()) + int64(max(100, timeoutMs))
   while int64(GetTickCount64()) < deadline:
+    if cancelCheck != nil and cancelCheck():
+      return none(WindowSummary)
     let found = findWindowByFilter(titleContains = titleContains)
     if found.isSome:
       return found
-    sleep(100)
+    sleep(60)
   none(WindowSummary)

@@ -5,7 +5,7 @@ import nim_mcp/[jsonrpc, server]
 import nim_winoffice/process
 import ../src/cu_server/[config, state, tools_office]
 
-const OutDir = "C:/Users/beetr/Documents/Tech/Personal/ComputerUse/scratch/cu_nim_test"
+let OutDir = getTempDir() / "cu_nim_test"
 
 proc callTool(mcp: McpServer, name: string, args: JsonNode): JsonNode =
   let msg = parseMessage($(%*{

@@ -1,12 +1,13 @@
 ## Shared thread-safe application state composing CaptureSession, SnapshotStore,
-## OfficeManager, locked target window, failsafe, and audit logger.
+## Office sessions, locked target window, failsafe, and audit logger.
 
 import std/[locks, options, strutils, tables]
 import winim/lean
 import nim_wincap/[types as wctypes, dpi, capture]
 import nim_winuia/[client as uiaclient, snapshot as uiasnap]
-import nim_winoffice/[excel, word, powerpoint]
-import ./[config, audit, failsafe]
+when not defined(noOffice):
+  import nim_winoffice/[excel, word, powerpoint]
+import ./[config, audit, failsafe, pen_input]
 
 type
   LockedTarget* = object
@@ -24,6 +25,7 @@ type
     capReady*: bool
     lockedTarget*: Option[LockedTarget]
     lastFrame*: Option[wctypes.Frame]
+    lastFrameHash*: uint64
 
     uiaLock*: Lock
     uiaClient*: uiaclient.UiaClient
@@ -31,9 +33,10 @@ type
 
     officeLock*: Lock
     nextOfficeId*: int
-    excelSessions*: Table[string, ExcelClient]
-    wordSessions*: Table[string, WordClient]
-    pptSessions*: Table[string, PowerPointClient]
+    when not defined(noOffice):
+      excelSessions*: Table[string, ExcelClient]
+      wordSessions*: Table[string, WordClient]
+      pptSessions*: Table[string, PowerPointClient]
 
 proc parseImageFormat*(name: string): wctypes.ImageFormat =
   case name.toLowerAscii()
@@ -43,18 +46,29 @@ proc parseImageFormat*(name: string): wctypes.ImageFormat =
   of "webp_lossless": wctypes.ifWebpLossless
   else: wctypes.ifJpeg
 
-proc newAppState*(cfg: ServerConfig, startHotkey: bool = true, onTrip: FailsafeCancelFn = nil): AppState =
+proc newAppState*(cfg: ServerConfig, startHotkey: bool = true,
+                  onTrip: FailsafeCancelFn = nil,
+                  onHotkey: FailsafeHotkeyFn = nil): AppState =
   enableDpiAwareness()
+  let effHooks = startHotkey and not cfg.noHooks
   result = AppState(
     cfg: cfg,
     audit: newAuditLogger(cfg.auditLogPath, enabled = not cfg.noAuditLog),
-    failsafe: newFailsafe(startHotkeyThread = startHotkey, cornerEnabled = true, onTrip = onTrip),
-    snapshotStore: uiasnap.newSnapshotStore(maxSnapshots = 2),
-    nextOfficeId: 1,
-    excelSessions: initTable[string, ExcelClient](),
-    wordSessions: initTable[string, WordClient](),
-    pptSessions: initTable[string, PowerPointClient]()
+    failsafe: newFailsafe(
+      startHotkeyThread = effHooks,
+      cornerEnabled = cfg.cornerFailsafe,
+      onTrip = onTrip,
+      shakeConfig = cfg.shakeConfig,
+      bindings = cfg.hotkeys,
+      onHotkey = onHotkey
+    ),
+    snapshotStore: uiasnap.newSnapshotStore(maxSnapshots = 4),
+    nextOfficeId: 1
   )
+  when not defined(noOffice):
+    result.excelSessions = initTable[string, ExcelClient]()
+    result.wordSessions = initTable[string, WordClient]()
+    result.pptSessions = initTable[string, PowerPointClient]()
   initLock(result.desktopLock)
   initLock(result.uiaLock)
   initLock(result.officeLock)
@@ -78,22 +92,30 @@ proc close*(st: AppState) =
   if st == nil:
     return
   {.gcsafe.}:
-    withLock st.officeLock:
-      for _, xl in st.excelSessions:
-        xl.close()
-      st.excelSessions.clear()
-      for _, wd in st.wordSessions:
-        wd.close()
-      st.wordSessions.clear()
-      for _, ppt in st.pptSessions:
-        ppt.close()
-      st.pptSessions.clear()
+    when not defined(noOffice):
+      withLock st.officeLock:
+        for _, xl in st.excelSessions:
+          xl.close()
+        st.excelSessions.clear()
+        for _, wd in st.wordSessions:
+          wd.close()
+        st.wordSessions.clear()
+        for _, ppt in st.pptSessions:
+          ppt.close()
+        st.pptSessions.clear()
     withLock st.uiaLock:
       if st.snapshotStore != nil:
-        st.snapshotStore.clear()
+        st.snapshotStore.close()
+        st.snapshotStore = nil
     withLock st.desktopLock:
       if st.capReady:
         st.capSession.close()
         st.capReady = false
+  closePenDevice()
   if st.failsafe != nil:
     st.failsafe.close()
+  if st.audit != nil:
+    st.audit.close()
+  deinitLock(st.officeLock)
+  deinitLock(st.uiaLock)
+  deinitLock(st.desktopLock)

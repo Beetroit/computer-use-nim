@@ -1,16 +1,21 @@
-## MCP tool wrappers over nim-winuia (cached snapshots, integer refs, verified patterns, modals).
+## MCP tool wrappers over nim-winuia (cached lazy snapshots, incremental diffs,
+## pixel-exact uia_click_ref, verified patterns, modals, and universal failsafe/privacy guards).
 
-import std/[json, locks, options, strutils, times]
+import std/[json, locks, math, options, strutils, times]
 import winim/lean
 import winim/inc/uiautomation
 import nim_winuia/[types as uiatypes, com as uiacom, patterns as uiapat,
                    snapshot as uiasnap, events as uiaev, modal as uiamodal]
 import nim_mcp/[types as mcptypes, server]
-import ./[audit, state]
+import ./[audit, failsafe, input, state, windows]
 
 proc getIntOr(args: JsonNode, key: string, defaultVal: int): int {.gcsafe.} =
-  if args != nil and args.hasKey(key) and args[key].kind == JInt: args[key].getInt()
-  else: defaultVal
+  if args != nil and args.hasKey(key):
+    case args[key].kind
+    of JInt: return args[key].getInt()
+    of JFloat: return int(round(args[key].getFloat()))
+    else: discard
+  defaultVal
 
 proc getBoolOr(args: JsonNode, key: string, defaultVal: bool): bool {.gcsafe.} =
   if args != nil and args.hasKey(key) and args[key].kind == JBool: args[key].getBool()
@@ -19,6 +24,11 @@ proc getBoolOr(args: JsonNode, key: string, defaultVal: bool): bool {.gcsafe.} =
 proc getStrOr(args: JsonNode, key: string, defaultVal: string = ""): string {.gcsafe.} =
   if args != nil and args.hasKey(key) and args[key].kind == JString: args[key].getStr()
   else: defaultVal
+
+proc ensureNotPrivateUia(st: AppState) {.gcsafe.} =
+  let blocked = checkPrivacyBlock(st.cfg.privateApps)
+  if blocked.len > 0:
+    raise newException(CatchableError, "Blocked by privacy rule while '" & blocked & "' is foreground.")
 
 proc targetHwndForUia(st: AppState, args: JsonNode): HWND {.gcsafe.} =
   if args.hasKey("hwnd") and args["hwnd"].kind == JInt and args["hwnd"].getBiggestInt() != 0:
@@ -39,7 +49,7 @@ proc resolveEl(st: AppState, args: JsonNode): uiacom.ComPtr[IUIAutomationElement
 proc registerUiaTools*(mcp: McpServer, st: AppState) =
   mcp.registerTool(
     "uia_snapshot",
-    "Capture a compact Playwright-style UIA snapshot ([1] button \"Save\" [state]) with cached integer refs.",
+    "Capture a compact Playwright-style UIA snapshot ([1] button \"Save\" [state]) with cached integer refs. Set diff=true to return only +added/-removed/~changed deltas against the previous snapshot for that window.",
     %*{
       "type": "object",
       "properties": {
@@ -48,10 +58,13 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
         "max_nodes": {"type": "integer", "minimum": 1, "maximum": 2000},
         "include_static_text": {"type": "boolean"},
         "include_empty_interactive": {"type": "boolean"},
-        "prune_offscreen": {"type": "boolean"}
+        "prune_offscreen": {"type": "boolean"},
+        "diff": {"type": "boolean", "default": false},
+        "verbose": {"type": "boolean", "default": false}
       }
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      ensureNotPrivateUia(st)
       let t0 = epochTime()
       let hw = targetHwndForUia(st, args)
       if hw == 0:
@@ -62,17 +75,73 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
       opts.includeStaticText = args.getBoolOr("include_static_text", false)
       opts.includeEmptyInteractive = args.getBoolOr("include_empty_interactive", false)
       opts.pruneOffscreen = args.getBoolOr("prune_offscreen", true)
+      opts.verbose = args.getBoolOr("verbose", false)
+      let wantDiff = args.getBoolOr("diff", false)
       var text = ""
       {.gcsafe.}:
         withLock st.uiaLock:
+          let prevOpt = if wantDiff: st.snapshotStore.previousForHwnd(cast[int64](hw)) else: none(uiasnap.Snapshot)
           let c = st.ensureUiaLocked()
           var snap = c.snapshotWindow(hw, opts)
           discard st.snapshotStore.save(snap)
-          text = formatSnapshot(snap, opts)
-      st.audit.record("client", "uia_snapshot", "ok", int((epochTime() - t0) * 1000.0), args)
+          if wantDiff and prevOpt.isSome:
+            text = formatSnapshotDiff(prevOpt.get(), snap, opts)
+          else:
+            text = formatSnapshot(snap, opts)
+      st.audit.record(ctx.clientLabel, "uia_snapshot", "ok", int((epochTime() - t0) * 1000.0), args)
       okText(text),
     annotations = some(McpToolAnnotations(readOnlyHint: some(true))),
     requiredScopes = ["read"]
+  )
+
+  mcp.registerTool(
+    "uia_click_ref",
+    "Click the exact physical screen center (or offset) of a cached UIA ref. Works on Electron/web/custom controls where InvokePattern fails — zero VLM coordinate drift.",
+    %*{
+      "type": "object",
+      "required": ["ref"],
+      "properties": {
+        "ref": {"type": "integer"},
+        "snapshot_id": {"type": "integer"},
+        "offset_x": {"type": "integer", "default": 0},
+        "offset_y": {"type": "integer", "default": 0},
+        "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+        "double_click": {"type": "boolean", "default": false},
+        "modifiers": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
+      let refId = args["ref"].getInt()
+      let sid = if args.hasKey("snapshot_id") and args["snapshot_id"].kind == JInt: uint64(args["snapshot_id"].getBiggestInt()) else: 0'u64
+      let ox = int32(args.getIntOr("offset_x", 0))
+      let oy = int32(args.getIntOr("offset_y", 0))
+      let btn = args.getStrOr("button", "left")
+      let dbl = args.getBoolOr("double_click", false)
+      var mods: seq[string] = @[]
+      if args.hasKey("modifiers") and args["modifiers"].kind == JArray:
+        for m in args["modifiers"]:
+          if m.kind == JString and m.getStr().len > 0:
+            mods.add(m.getStr())
+
+      var nodeInfo: uiasnap.SnapshotNode
+      var el: uiacom.ComPtr[IUIAutomationElement]
+      {.gcsafe.}:
+        withLock st.uiaLock:
+          el = st.snapshotStore.resolveRef(refId, sid)
+          nodeInfo = st.snapshotStore.resolveRefNode(refId, sid)
+      let ptOpt = el.resolveClickPoint(nodeInfo.rect)
+      if ptOpt.isNone:
+        return errorResult("Could not determine physical click point for ref " & $refId)
+      let cx = ptOpt.get().x + ox
+      let cy = ptOpt.get().y + oy
+      {.gcsafe.}:
+        withLock st.desktopLock:
+          st.failsafe.checkAndGuard()
+          clickAt(cx, cy, btn, dbl, modifiers = mods)
+      st.audit.record(ctx.clientLabel, "uia_click_ref", "ok", 0, %*{"ref": refId, "x": cx, "y": cy})
+      okText($(%*{"clicked": true, "ref": refId, "x": cx, "y": cy})),
+    requiredScopes = ["input"]
   )
 
   mcp.registerTool(
@@ -84,9 +153,10 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
       "properties": {"ref": {"type": "integer"}, "snapshot_id": {"type": "integer"}}
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
       let el = resolveEl(st, args)
       let res = el.invoke()
-      st.audit.record("client", "uia_invoke", "ok", 0, args)
+      st.audit.record(ctx.clientLabel, "uia_invoke", "ok", 0, args)
       okText($(%*{"invoked": res.invoked, "element_gone": res.elementGone})),
     requiredScopes = ["input"]
   )
@@ -97,13 +167,10 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
     %*{
       "type": "object",
       "required": ["ref"],
-      "properties": {
-        "ref": {"type": "integer"},
-        "snapshot_id": {"type": "integer"},
-        "target": {"type": "string", "enum": ["on", "off"]}
-      }
+      "properties": {"ref": {"type": "integer"}, "snapshot_id": {"type": "integer"}, "target": {"type": "string", "enum": ["on", "off"]}}
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
       let el = resolveEl(st, args)
       let target = args.getStrOr("target").toLowerAscii()
       let res =
@@ -111,7 +178,7 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
         of "on": el.setToggle(tsOn)
         of "off": el.setToggle(tsOff)
         else: el.toggle()
-      st.audit.record("client", "uia_toggle", "ok", 0, args)
+      st.audit.record(ctx.clientLabel, "uia_toggle", "ok", 0, args)
       okText($(%*{"previous": $res.previous, "current": $res.current, "changed": res.changed, "element_gone": res.elementGone})),
     requiredScopes = ["input"]
   )
@@ -122,17 +189,13 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
     %*{
       "type": "object",
       "required": ["ref", "value"],
-      "properties": {
-        "ref": {"type": "integer"},
-        "snapshot_id": {"type": "integer"},
-        "value": {"type": "string"}
-      }
+      "properties": {"ref": {"type": "integer"}, "snapshot_id": {"type": "integer"}, "value": {"type": "string"}}
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
       let el = resolveEl(st, args)
-      let val = args["value"].getStr()
-      let res = el.setValue(val)
-      st.audit.record("client", "uia_set_value", "ok", 0, args)
+      let res = el.setValue(args["value"].getStr())
+      st.audit.record(ctx.clientLabel, "uia_set_value", "ok", 0, args)
       okText($(%*{"previous": res.previous, "current": res.current, "matches": res.matches, "redacted": res.redacted})),
     requiredScopes = ["input"]
   )
@@ -146,8 +209,10 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
       "properties": {"ref": {"type": "integer"}, "snapshot_id": {"type": "integer"}}
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
       let el = resolveEl(st, args)
       let res = el.selectItem()
+      st.audit.record(ctx.clientLabel, "uia_select", "ok", 0, args)
       okText($(%*{"was_selected": res.wasSelected, "is_selected": res.isSelected, "element_gone": res.elementGone})),
     requiredScopes = ["input"]
   )
@@ -158,16 +223,14 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
     %*{
       "type": "object",
       "required": ["ref"],
-      "properties": {
-        "ref": {"type": "integer"},
-        "snapshot_id": {"type": "integer"},
-        "state": {"type": "string", "enum": ["expand", "collapse"]}
-      }
+      "properties": {"ref": {"type": "integer"}, "snapshot_id": {"type": "integer"}, "state": {"type": "string", "enum": ["expand", "collapse"]}}
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
       let el = resolveEl(st, args)
       let mode = args.getStrOr("state", "expand").toLowerAscii()
       let res = if mode == "collapse": el.collapse() else: el.expand()
+      st.audit.record(ctx.clientLabel, "uia_expand", "ok", 0, args)
       okText($(%*{"previous": $res.previous, "current": $res.current, "changed": res.changed})),
     requiredScopes = ["input"]
   )
@@ -179,21 +242,22 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
       "type": "object",
       "required": ["ref"],
       "properties": {
-        "ref": {"type": "integer"},
-        "snapshot_id": {"type": "integer"},
-        "vertical_percent": {"type": "number"},
-        "horizontal_percent": {"type": "number"},
+        "ref": {"type": "integer"}, "snapshot_id": {"type": "integer"},
+        "vertical_percent": {"type": "number"}, "horizontal_percent": {"type": "number"},
         "into_view": {"type": "boolean"}
       }
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
       let el = resolveEl(st, args)
       if args.getBoolOr("into_view", false):
         el.scrollIntoView()
+        st.audit.record(ctx.clientLabel, "uia_scroll", "ok", 0, args)
         return okText($(%*{"ok": true, "into_view": true}))
       let vp = if args.hasKey("vertical_percent") and args["vertical_percent"].kind in {JFloat, JInt}: some(args["vertical_percent"].getFloat()) else: none(float64)
       let hp = if args.hasKey("horizontal_percent") and args["horizontal_percent"].kind in {JFloat, JInt}: some(args["horizontal_percent"].getFloat()) else: none(float64)
       let info = el.setScrollPercent(hp, vp)
+      st.audit.record(ctx.clientLabel, "uia_scroll", "ok", 0, args)
       okText($(%*{"horizontal_percent": info.horizontalPercent, "vertical_percent": info.verticalPercent})),
     requiredScopes = ["input"]
   )
@@ -204,13 +268,10 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
     %*{
       "type": "object",
       "required": ["ref"],
-      "properties": {
-        "ref": {"type": "integer"},
-        "snapshot_id": {"type": "integer"},
-        "max_chars": {"type": "integer"}
-      }
+      "properties": {"ref": {"type": "integer"}, "snapshot_id": {"type": "integer"}, "max_chars": {"type": "integer"}}
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      ensureNotPrivateUia(st)
       let el = resolveEl(st, args)
       let res = el.readText(args.getIntOr("max_chars", 8192))
       okText($(%*{"text": res.text, "truncated": res.truncated})),
@@ -224,10 +285,8 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
     %*{
       "type": "object",
       "properties": {
-        "title_contains": {"type": "string"},
-        "class_name": {"type": "string"},
-        "pid": {"type": "integer"},
-        "timeout_ms": {"type": "integer"}
+        "title_contains": {"type": "string"}, "class_name": {"type": "string"},
+        "pid": {"type": "integer"}, "timeout_ms": {"type": "integer"}
       }
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
@@ -250,10 +309,7 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
   mcp.registerTool(
     "uia_detect_modals",
     "Detect blocking modal dialogs or popups for a window handle.",
-    %*{
-      "type": "object",
-      "properties": {"hwnd": {"type": "integer"}, "pid": {"type": "integer"}}
-    },
+    %*{"type": "object", "properties": {"hwnd": {"type": "integer"}, "pid": {"type": "integer"}}},
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
       let hw = targetHwndForUia(st, args)
       let pid = int32(args.getIntOr("pid", 0))
@@ -266,13 +322,8 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
             for b in m.buttons:
               btns.add(%b.name)
             arr.add(%*{
-              "hwnd": m.hwnd,
-              "pid": m.pid,
-              "title": m.title,
-              "class_name": m.className,
-              "source": $m.source,
-              "message_text": m.messageText,
-              "buttons": btns
+              "hwnd": m.hwnd, "pid": m.pid, "title": m.title, "class_name": m.className,
+              "source": $m.source, "message_text": m.messageText, "buttons": btns
             })
       okText($(%*{"modals": arr})),
     annotations = some(McpToolAnnotations(readOnlyHint: some(true))),
@@ -285,13 +336,10 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
     %*{
       "type": "object",
       "required": ["button"],
-      "properties": {
-        "hwnd": {"type": "integer"},
-        "pid": {"type": "integer"},
-        "button": {"type": "string"}
-      }
+      "properties": {"hwnd": {"type": "integer"}, "pid": {"type": "integer"}, "button": {"type": "string"}}
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
       let hw = targetHwndForUia(st, args)
       let pid = int32(args.getIntOr("pid", 0))
       let btn = args["button"].getStr()
@@ -302,6 +350,7 @@ proc registerUiaTools*(mcp: McpServer, st: AppState) =
           if modals.len == 0:
             return errorResult("No modal dialog detected.")
           let res = modals[0].dismissModalButton(btn)
+          st.audit.record(ctx.clientLabel, "uia_dismiss_modal", "ok", 0, args)
           return okText($(%*{"invoked": res.invoked, "element_gone": res.elementGone, "dialog_title": modals[0].title})),
     requiredScopes = ["input"]
   )

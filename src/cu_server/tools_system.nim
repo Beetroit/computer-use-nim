@@ -4,7 +4,7 @@
 
 import std/[json, options, times]
 import nim_mcp/[types as mcptypes, server]
-import ./[audit, state, system_actions]
+import ./[audit, failsafe, state, system_actions]
 
 proc annDestructive(title: string): Option[McpToolAnnotations] =
   some(McpToolAnnotations(title: some(title), readOnlyHint: some(false), destructiveHint: some(true)))
@@ -16,7 +16,7 @@ proc runWithProgressAndSchedule(ctx: McpRequestContext, st: AppState, pm: PowerM
   ctx.sendProgress(0.6, some(1.0), "Scheduling " & action & " in " & $graceMs & " ms (cancellable)")
   pm.schedulePowerAction(action, graceMs)
   ctx.sendProgress(1.0, some(1.0), "Scheduled; flushing response before execution")
-  st.audit.record("client", action, "ok", int((epochTime() - t0) * 1000.0), %*{"grace_ms": graceMs})
+  st.audit.record(ctx.clientLabel, action, "ok", int((epochTime() - t0) * 1000.0), %*{"grace_ms": graceMs})
   okText($(%*{
     "ok": true,
     "action": action,
@@ -35,6 +35,7 @@ proc registerDirectPowerTool(mcp: McpServer, st: AppState, pm: PowerManager, act
       }
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
       let g = if args.hasKey("grace_ms") and args["grace_ms"].kind == JInt: args["grace_ms"].getInt() else: st.cfg.powerGraceMs
       runWithProgressAndSchedule(ctx, st, pm, actName, g),
     annotations = annDestructive(actName),
@@ -49,7 +50,7 @@ proc registerSystemTools*(mcp: McpServer, st: AppState, pm: PowerManager) =
     %*{"type": "object", "properties": {}},
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
       let (cancelled, act) = pm.cancelPending()
-      st.audit.record("client", "cancel_pending_power_action", "ok", 0, args)
+      st.audit.record(ctx.clientLabel, "cancel_pending_power_action", "ok", 0, args)
       okText($(%*{"cancelled": cancelled, "action": act})),
     annotations = some(McpToolAnnotations(readOnlyHint: some(false), destructiveHint: some(false))),
     requiredScopes = ["input"]
@@ -73,11 +74,12 @@ proc registerSystemTools*(mcp: McpServer, st: AppState, pm: PowerManager) =
         }
       },
       proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+        st.failsafe.checkAndGuard()
         let act = args["action"].getStr()
         let reason = args["reason"].getStr()
         let g = if args.hasKey("grace_ms") and args["grace_ms"].kind == JInt: args["grace_ms"].getInt() else: st.cfg.powerGraceMs
         let ch = pm.createChallenge(act, reason, g)
-        st.audit.record("client", "request_system_action", "ok", 0, args)
+        st.audit.record(ctx.clientLabel, "request_system_action", "ok", 0, args)
         okText($(%*{
           "approval_required": true,
           "challenge_id": ch.id,
@@ -85,7 +87,8 @@ proc registerSystemTools*(mcp: McpServer, st: AppState, pm: PowerManager) =
           "expires_in_sec": ch.expiresInSec,
           "instructions": "Ask the user to read the 6-digit code from the host terminal (stderr) or popup and call confirm_system_action."
         })),
-      annotations = some(McpToolAnnotations(readOnlyHint: some(false), destructiveHint: some(false)))
+      annotations = some(McpToolAnnotations(readOnlyHint: some(false), destructiveHint: some(false))),
+      requiredScopes = ["input"]
     )
 
     mcp.registerTool(
@@ -100,12 +103,14 @@ proc registerSystemTools*(mcp: McpServer, st: AppState, pm: PowerManager) =
         }
       },
       proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+        st.failsafe.checkAndGuard()
         let cid = args["challenge_id"].getStr()
         let code = args["code"].getStr()
         let res = pm.verifyAndConsumeChallenge(cid, code)
         if not res.ok:
-          st.audit.record("client", "confirm_system_action", "error", 0, args, res.err)
+          st.audit.record(ctx.clientLabel, "confirm_system_action", "error", 0, args, res.err)
           return errorResult(res.err)
         runWithProgressAndSchedule(ctx, st, pm, res.action, res.graceMs),
-      annotations = annDestructive("confirm_system_action")
+      annotations = annDestructive("confirm_system_action"),
+      requiredScopes = ["input"]
     )

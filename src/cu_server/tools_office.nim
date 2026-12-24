@@ -3,7 +3,13 @@
 import std/[json, locks, options, strutils, tables]
 import nim_winoffice/[types as offTypes, worker, excel, word, powerpoint]
 import nim_mcp/[types as mcptypes, server]
-import ./[audit, state]
+import ./[audit, failsafe, state]
+
+proc makeOfficeCfg(st: AppState, visible: bool = false): OfficeConfig {.gcsafe.} =
+  result = defaultOfficeConfig()
+  result.visible = visible
+  result.allowUncPaths = st.cfg.allowUncPaths
+  result.allowedRoots = st.cfg.allowedPaths
 
 proc parseOpenMode(s: string): OpenMode =
   case s.toLowerAscii()
@@ -114,7 +120,8 @@ proc registerOfficeTools*(mcp: McpServer, st: AppState) =
       }
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
-      var cfg = defaultOfficeConfig()
+      st.failsafe.checkAndGuard()
+      var cfg = makeOfficeCfg(st)
       if args.hasKey("visible") and args["visible"].kind == JBool:
         cfg.visible = args["visible"].getBool()
       let modeStr = if args.hasKey("mode") and args["mode"].kind == JString: args["mode"].getStr() else: "auto"
@@ -124,7 +131,7 @@ proc registerOfficeTools*(mcp: McpServer, st: AppState) =
         withLock st.officeLock:
           key = st.nextSessionKeyLocked("excel")
           st.excelSessions[key] = xl
-      st.audit.record("client", "excel_open", "ok", 0, args)
+      st.audit.record(ctx.clientLabel, "excel_open", "ok", 0, args)
       okText($(%*{"session": key, "pid": xl.session.procInfo.pid, "owned": xl.session.procInfo.owned})),
     requiredScopes = ["office"]
   )
@@ -272,10 +279,12 @@ proc registerOfficeTools*(mcp: McpServer, st: AppState) =
         "session": {"type": "string"}, "workbook": {"type": "integer"},
         "sheet": {"type": "string"}, "range": {"type": "string"},
         "title": {"type": "string"},
+        "anchor_cell": {"type": "string"},
         "chart_type": {"type": "string", "enum": ["column", "bar", "line", "pie", "scatter"]}
       }
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
       let xl = getExcel(st, args["session"].getStr())
       let ct = case (if args.hasKey("chart_type") and args["chart_type"].kind == JString: args["chart_type"].getStr().toLowerAscii() else: "column")
         of "bar": xlBarClustered
@@ -284,8 +293,39 @@ proc registerOfficeTools*(mcp: McpServer, st: AppState) =
         of "scatter": xlXYScatterLines
         else: xlColumnClustered
       let title = if args.hasKey("title") and args["title"].kind == JString: args["title"].getStr() else: ""
-      let cname = xl.createChart(args["workbook"].getInt(), args["sheet"].getStr(), args["range"].getStr(), ct, title)
+      let anchorCell = if args.hasKey("anchor_cell") and args["anchor_cell"].kind == JString: args["anchor_cell"].getStr() else: ""
+      let cname = xl.createChart(args["workbook"].getInt(), args["sheet"].getStr(), args["range"].getStr(), ct, title, anchorCell = anchorCell)
+      st.audit.record(ctx.clientLabel, "excel_create_chart", "ok", 0, args)
       okText($(%*{"chart_name": cname})),
+    requiredScopes = ["office"]
+  )
+
+  mcp.registerTool(
+    "excel_move_chart",
+    "Move and/or resize an embedded Excel chart deterministically via COM (e.g. anchor_cell='A12').",
+    %*{
+      "type": "object",
+      "required": ["session", "workbook", "sheet", "chart_name"],
+      "properties": {
+        "session": {"type": "string"}, "workbook": {"type": "integer"},
+        "sheet": {"type": "string"}, "chart_name": {"type": "string"},
+        "anchor_cell": {"type": "string"},
+        "left": {"type": "number"}, "top": {"type": "number"},
+        "width": {"type": "number"}, "height": {"type": "number"}
+      }
+    },
+    proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
+      st.failsafe.checkAndGuard()
+      let xl = getExcel(st, args["session"].getStr())
+      let anchorCell = if args.hasKey("anchor_cell") and args["anchor_cell"].kind == JString: args["anchor_cell"].getStr() else: ""
+      let l = if args.hasKey("left") and args["left"].kind in {JFloat, JInt}: args["left"].getFloat() else: -1.0
+      let t = if args.hasKey("top") and args["top"].kind in {JFloat, JInt}: args["top"].getFloat() else: -1.0
+      let w = if args.hasKey("width") and args["width"].kind in {JFloat, JInt}: args["width"].getFloat() else: -1.0
+      let h = if args.hasKey("height") and args["height"].kind in {JFloat, JInt}: args["height"].getFloat() else: -1.0
+      xl.moveChart(args["workbook"].getInt(), args["sheet"].getStr(), args["chart_name"].getStr(),
+                   anchorCell = anchorCell, left = l, top = t, width = w, height = h)
+      st.audit.record(ctx.clientLabel, "excel_move_chart", "ok", 0, args)
+      okText($(%*{"ok": true})),
     requiredScopes = ["office"]
   )
 
@@ -390,7 +430,8 @@ proc registerOfficeTools*(mcp: McpServer, st: AppState) =
       }
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
-      var cfg = defaultOfficeConfig()
+      st.failsafe.checkAndGuard()
+      var cfg = makeOfficeCfg(st)
       if args.hasKey("visible") and args["visible"].kind == JBool:
         cfg.visible = args["visible"].getBool()
       let modeStr = if args.hasKey("mode") and args["mode"].kind == JString: args["mode"].getStr() else: "auto"
@@ -400,6 +441,7 @@ proc registerOfficeTools*(mcp: McpServer, st: AppState) =
         withLock st.officeLock:
           key = st.nextSessionKeyLocked("word")
           st.wordSessions[key] = wd
+      st.audit.record(ctx.clientLabel, "word_open", "ok", 0, args)
       okText($(%*{"session": key, "pid": wd.session.procInfo.pid, "owned": wd.session.procInfo.owned})),
     requiredScopes = ["office"]
   )
@@ -597,7 +639,8 @@ proc registerOfficeTools*(mcp: McpServer, st: AppState) =
       }
     },
     proc(ctx: McpRequestContext, args: JsonNode): McpToolResult {.gcsafe.} =
-      var cfg = defaultOfficeConfig()
+      st.failsafe.checkAndGuard()
+      var cfg = makeOfficeCfg(st)
       if args.hasKey("visible") and args["visible"].kind == JBool:
         cfg.visible = args["visible"].getBool()
       let modeStr = if args.hasKey("mode") and args["mode"].kind == JString: args["mode"].getStr() else: "auto"
@@ -607,6 +650,7 @@ proc registerOfficeTools*(mcp: McpServer, st: AppState) =
         withLock st.officeLock:
           key = st.nextSessionKeyLocked("ppt")
           st.pptSessions[key] = ppt
+      st.audit.record(ctx.clientLabel, "ppt_open", "ok", 0, args)
       okText($(%*{"session": key, "pid": ppt.session.procInfo.pid, "owned": ppt.session.procInfo.owned})),
     requiredScopes = ["office"]
   )

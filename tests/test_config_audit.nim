@@ -3,7 +3,7 @@
 import std/[json, os, sets, strutils, unittest]
 import ../src/cu_server/[config, audit]
 
-const ScratchDir = "C:/Users/beetr/Documents/Tech/Personal/ComputerUse/scratch/cu_nim_test"
+let ScratchDir = getTempDir() / "cu_nim_test"
 
 suite "computer-use-nim config & audit":
   test "parseCliArgs defaults and explicit flags":

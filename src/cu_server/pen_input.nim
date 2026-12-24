@@ -86,7 +86,25 @@ type
     errorCode*: int32
     errorMsg*: string
 
-var gPenApi: PenApi
+var
+  gPenApi: PenApi
+  gPooledPenDev: HSYNTHETICPOINTERDEVICE = 0
+
+proc closePenDevice*() {.gcsafe.} =
+  {.gcsafe.}:
+    if gPooledPenDev != 0 and gPenApi.destroyFn != nil:
+      gPenApi.destroyFn(gPooledPenDev)
+      gPooledPenDev = 0
+
+proc acquirePenDevice(): tuple[dev: HSYNTHETICPOINTERDEVICE, err: int32] {.gcsafe.} =
+  {.gcsafe.}:
+    if gPooledPenDev != 0:
+      return (gPooledPenDev, 0'i32)
+    let d = gPenApi.createFn(PtPen, 1'u32, PointerFeedbackDefault)
+    if d == 0:
+      return (0, int32(GetLastError()))
+    gPooledPenDev = d
+    (d, 0'i32)
 
 proc ensurePenApi(): bool {.gcsafe.} =
   {.gcsafe.}:
@@ -122,15 +140,9 @@ proc injectPenStroke*(samples: openArray[PenSample], scheduleMs: openArray[float
   if not ensurePenApi():
     return PenStrokeResult(ok: false, errorMsg: "Synthetic pointer injection API not available on this Windows version.")
 
-  var dev: HSYNTHETICPOINTERDEVICE = 0
-  {.gcsafe.}:
-    dev = gPenApi.createFn(PtPen, 1'u32, PointerFeedbackDefault)
+  let (dev, createErr) = acquirePenDevice()
   if dev == 0:
-    let err = int32(GetLastError())
-    return PenStrokeResult(ok: false, errorCode: err, errorMsg: "CreateSyntheticPointerDevice failed (error " & $err & ").")
-  defer:
-    {.gcsafe.}:
-      gPenApi.destroyFn(dev)
+    return PenStrokeResult(ok: false, errorCode: createErr, errorMsg: "CreateSyntheticPointerDevice failed (error " & $createErr & ").")
 
   discard timeBeginPeriod(1)
   defer: discard timeEndPeriod(1)
@@ -149,6 +161,9 @@ proc injectPenStroke*(samples: openArray[PenSample], scheduleMs: openArray[float
         raise newException(OSError, "InjectSyntheticPointerInput failed (error " & $err & ")")
     return true
 
+  var inContact = false
+  var lastSample = samples[0]
+
   try:
     # Hover at start point
     var hover = makePenPacket(samples[0].x, samples[0].y, 0, samples[0].tiltX, samples[0].tiltY,
@@ -160,37 +175,59 @@ proc injectPenStroke*(samples: openArray[PenSample], scheduleMs: openArray[float
     var down = makePenPacket(samples[0].x, samples[0].y, max(1'i32, samples[0].pressure), samples[0].tiltX, samples[0].tiltY,
                              PointerFlagInRange or PointerFlagInContact or PointerFlagDown or PointerFlagPrimary)
     discard sendPkt(down)
+    inContact = true
     inc sent
 
     let useSched = scheduleMs.len == samples.len
     for i in 1 ..< samples.len:
       if cancelCheck != nil and cancelCheck():
-        var upCancel = makePenPacket(samples[i - 1].x, samples[i - 1].y, 0, samples[i - 1].tiltX, samples[i - 1].tiltY,
+        var upCancel = makePenPacket(lastSample.x, lastSample.y, 0, lastSample.tiltX, lastSample.tiltY,
                                      PointerFlagInRange or PointerFlagUp or PointerFlagPrimary)
         discard sendPkt(upCancel)
+        inContact = false
         return PenStrokeResult(ok: false, pointsSent: sent,
                                elapsedMs: int((getMonoTime() - t0).inMilliseconds),
                                errorMsg: "cancelled")
       if useSched:
         let targetMs = scheduleMs[i]
-        let elapsed = float64((getMonoTime() - t0).inMicroseconds) / 1000.0
-        let waitMs = targetMs - elapsed
-        if waitMs >= 1.5:
-          sleep(int(waitMs))
+        while true:
+          if cancelCheck != nil and cancelCheck():
+            var upCancel = makePenPacket(lastSample.x, lastSample.y, 0, lastSample.tiltX, lastSample.tiltY,
+                                         PointerFlagInRange or PointerFlagUp or PointerFlagPrimary)
+            discard sendPkt(upCancel)
+            inContact = false
+            return PenStrokeResult(ok: false, pointsSent: sent,
+                                   elapsedMs: int((getMonoTime() - t0).inMilliseconds),
+                                   errorMsg: "cancelled")
+          let elapsed = float64((getMonoTime() - t0).inMicroseconds) / 1000.0
+          let waitMs = targetMs - elapsed
+          if waitMs < 1.5:
+            break
+          sleep(min(10, int(waitMs)))
       else:
         sleep(2)
       let s = samples[i]
+      lastSample = s
       var upd = makePenPacket(s.x, s.y, max(1'i32, s.pressure), s.tiltX, s.tiltY,
                               PointerFlagInRange or PointerFlagInContact or PointerFlagUpdate or PointerFlagPrimary)
       discard sendPkt(upd)
       inc sent
 
-    let last = samples[^1]
-    var up = makePenPacket(last.x, last.y, 0, last.tiltX, last.tiltY,
+    var up = makePenPacket(lastSample.x, lastSample.y, 0, lastSample.tiltX, lastSample.tiltY,
                            PointerFlagInRange or PointerFlagUp or PointerFlagPrimary)
     discard sendPkt(up)
+    inContact = false
     PenStrokeResult(ok: true, pointsSent: sent, elapsedMs: int((getMonoTime() - t0).inMilliseconds))
   except OSError as e:
+    if inContact:
+      try:
+        var upErr = makePenPacket(lastSample.x, lastSample.y, 0, lastSample.tiltX, lastSample.tiltY,
+                                  PointerFlagInRange or PointerFlagUp or PointerFlagPrimary)
+        {.gcsafe.}:
+          discard gPenApi.injectFn(dev, addr upErr, 1'u32)
+      except Exception:
+        discard
+    closePenDevice()
     PenStrokeResult(ok: false, pointsSent: sent,
                     elapsedMs: int((getMonoTime() - t0).inMilliseconds),
                     errorCode: int32(GetLastError()),

@@ -1,7 +1,11 @@
-## CLI configuration parser, scoped token-file loader, and defaults for computer-use-nim.
+## CLI configuration parser, scoped token-file loader, privacy/path policies,
+## remappable hotkeys, violent mouse-shake takeover config, and defaults.
 
 import std/[json, os, sets, strutils]
 import nim_mcp/security
+import ./[hotkeys, shake_detector]
+
+const DefaultPrivacyApps* = ["1password", "bitwarden", "keepass", "windows security", "lastpass", "dashlane"]
 
 type
   TransportMode* = enum
@@ -26,6 +30,17 @@ type
     defaultFormat*: string
     defaultQuality*: int
     defaultMaxWidth*: int
+    defaultShotMode*: string   ## full | auto | delta
+    toolProfile*: string       ## core | desktop | office | creative | all
+    noHooks*: bool
+    cornerFailsafe*: bool
+    enableGzip*: bool
+    maxBodyBytes*: int
+    privateApps*: seq[string]
+    allowUncPaths*: bool
+    allowedPaths*: seq[string]
+    hotkeys*: seq[HotkeyBinding]
+    shakeConfig*: ShakeConfig
     showHelp*: bool
     generatedToken*: string
 
@@ -55,12 +70,22 @@ proc defaultServerConfig*(): ServerConfig =
     defaultFormat: "jpeg",
     defaultQuality: 78,
     defaultMaxWidth: 1280,
+    defaultShotMode: "full",
+    toolProfile: "all",
+    noHooks: false,
+    cornerFailsafe: true,
+    enableGzip: true,
+    maxBodyBytes: 16 * 1024 * 1024,
+    privateApps: @[],
+    allowUncPaths: false,
+    allowedPaths: @[],
+    hotkeys: defaultHotkeyBindings(),
+    shakeConfig: defaultShakeConfig(),
     showHelp: false,
     generatedToken: ""
   )
 
 proc loadTokenFile*(path: string): seq[ScopedToken] =
-  ## Load scoped tokens from a JSON array: [{"label":"...","token":"...","scopes":["read","input"]}]
   if not fileExists(path):
     raise newException(ValueError, "Token file not found: " & path)
   let raw = parseFile(path)
@@ -87,52 +112,43 @@ proc parseCliArgs*(args: openArray[string]): ServerConfig =
   var i = 0
   while i < args.len:
     let a = args[i]
+    template needVal(): string =
+      inc i
+      if i >= args.len: raise newException(ValueError, "Missing value for " & a)
+      args[i]
+
     case a
     of "-h", "--help":
       result.showHelp = true
       return
     of "--transport":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --transport")
-      let v = args[i].toLowerAscii()
+      let v = needVal().toLowerAscii()
       case v
       of "stdio": result.transport = tmStdio
       of "http": result.transport = tmHttp
       else: raise newException(ValueError, "Invalid --transport value (expected stdio or http): " & v)
     of "--host":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --host")
-      result.host = args[i].strip()
+      result.host = needVal().strip()
     of "--port":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --port")
-      result.port = parseInt(args[i])
+      result.port = parseInt(needVal())
       if result.port < 1 or result.port > 65535:
         raise newException(ValueError, "Invalid port: " & $result.port)
     of "--path":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --path")
-      result.path = args[i].strip()
+      result.path = needVal().strip()
     of "--token":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --token")
-      let tok = args[i].strip()
+      let tok = needVal().strip()
       if tok.len == 0: raise newException(ValueError, "--token cannot be empty")
       result.tokens.add(ScopedToken(label: "cli", token: tok, scopes: toHashSet(["*"])))
       result.requireAuth = true
     of "--token-env":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --token-env")
-      let tok = getEnv(args[i]).strip()
+      let varName = needVal()
+      let tok = getEnv(varName).strip()
       if tok.len == 0:
-        raise newException(ValueError, "Environment variable '" & args[i] & "' is empty or unset.")
-      result.tokens.add(ScopedToken(label: "env:" & args[i], token: tok, scopes: toHashSet(["*"])))
+        raise newException(ValueError, "Environment variable '" & varName & "' is empty or unset.")
+      result.tokens.add(ScopedToken(label: "env:" & varName, token: tok, scopes: toHashSet(["*"])))
       result.requireAuth = true
     of "--token-file":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --token-file")
-      let loaded = loadTokenFile(args[i])
-      for t in loaded:
+      for t in loadTokenFile(needVal()):
         result.tokens.add(t)
       result.requireAuth = true
     of "--generate-token":
@@ -141,13 +157,9 @@ proc parseCliArgs*(args: openArray[string]): ServerConfig =
       result.tokens.add(ScopedToken(label: "generated", token: tok, scopes: toHashSet(["*"])))
       result.requireAuth = true
     of "--allowed-host":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --allowed-host")
-      result.allowedHosts.add(args[i].strip())
+      result.allowedHosts.add(needVal().strip())
     of "--allowed-ip":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --allowed-ip")
-      result.allowedIps.add(args[i].strip())
+      result.allowedIps.add(needVal().strip())
     of "--allow-insecure-no-auth":
       result.allowInsecureNoAuth = true
     of "--allow-system-actions":
@@ -155,36 +167,74 @@ proc parseCliArgs*(args: openArray[string]): ServerConfig =
     of "--no-approval-popup":
       result.noApprovalPopup = true
     of "--power-grace-ms":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --power-grace-ms")
-      result.powerGraceMs = max(250, parseInt(args[i]))
+      result.powerGraceMs = max(250, parseInt(needVal()))
     of "--audit-log":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --audit-log")
-      result.auditLogPath = args[i]
+      result.auditLogPath = needVal()
       result.noAuditLog = false
     of "--no-audit-log":
       result.noAuditLog = true
     of "--format":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --format")
-      let f = args[i].toLowerAscii()
+      let f = needVal().toLowerAscii()
       if f notin ["jpeg", "png", "webp_lossy", "webp_lossless"]:
         raise newException(ValueError, "Invalid --format: " & f)
       result.defaultFormat = f
     of "--quality":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --quality")
-      result.defaultQuality = clamp(parseInt(args[i]), 1, 100)
+      result.defaultQuality = clamp(parseInt(needVal()), 1, 100)
     of "--max-width":
-      inc i
-      if i >= args.len: raise newException(ValueError, "Missing value for --max-width")
-      result.defaultMaxWidth = max(160, parseInt(args[i]))
+      result.defaultMaxWidth = max(160, parseInt(needVal()))
+    of "--shot-mode":
+      let m = needVal().toLowerAscii()
+      if m notin ["full", "auto", "delta"]:
+        raise newException(ValueError, "Invalid --shot-mode (expected full, auto, or delta): " & m)
+      result.defaultShotMode = m
+    of "--profile":
+      let p = needVal().toLowerAscii()
+      if p notin ["core", "desktop", "office", "creative", "all"]:
+        raise newException(ValueError, "Invalid --profile (expected core, desktop, office, creative, or all): " & p)
+      result.toolProfile = p
+    of "--no-hooks":
+      result.noHooks = true
+    of "--no-corner-failsafe":
+      result.cornerFailsafe = false
+    of "--no-gzip":
+      result.enableGzip = false
+    of "--max-body-mb":
+      result.maxBodyBytes = max(1, parseInt(needVal())) * 1024 * 1024
+    of "--private-app":
+      let pa = needVal().strip().toLowerAscii()
+      if pa.len > 0 and pa notin result.privateApps:
+        result.privateApps.add(pa)
+    of "--default-privacy":
+      for pa in DefaultPrivacyApps:
+        if pa notin result.privateApps:
+          result.privateApps.add(pa)
+    of "--allow-unc-paths":
+      result.allowUncPaths = true
+    of "--allow-path":
+      let ap = needVal().strip()
+      if ap.len > 0:
+        result.allowedPaths.add(ap)
+    of "--failsafe-hotkey":
+      result.hotkeys.upsertBinding(parseHotkeyBinding("failsafe_trip", needVal(), mode = hkmTrigger))
+    of "--hotkey":
+      result.hotkeys.upsertBinding(parseHotkeyAssignment(needVal()))
+    of "--hotkey-config":
+      result.hotkeys = loadHotkeyConfigFile(needVal(), result.hotkeys)
+    of "--no-mouse-shake":
+      result.shakeConfig.enabled = false
+    of "--shake-cycles":
+      result.shakeConfig.minCycles = parseInt(needVal())
+      result.shakeConfig = sanitizeShakeConfig(result.shakeConfig)
+    of "--shake-min-px":
+      result.shakeConfig.minSwingPx = parseInt(needVal())
+      result.shakeConfig = sanitizeShakeConfig(result.shakeConfig)
+    of "--shake-window-ms":
+      result.shakeConfig.maxWindowMs = parseInt(needVal())
+      result.shakeConfig = sanitizeShakeConfig(result.shakeConfig)
     else:
       raise newException(ValueError, "Unknown CLI flag: " & a)
     inc i
 
-  # Automatically allow binding host header when HTTP binds a non-loopback IP/hostname.
   if result.transport == tmHttp and not isLoopbackHost(result.host):
     result.allowedHosts.add(result.host)
     result.allowedHosts.add(result.host & ":*")
@@ -192,7 +242,7 @@ proc parseCliArgs*(args: openArray[string]): ServerConfig =
       result.requireAuth = true
 
 proc usageText*(): string =
-  """computer_use_mcp — Single-binary Windows desktop MCP server (Nim v2)
+  """computer_use_mcp — Single-binary Windows desktop MCP server (Nim 2.4+)
 
 Options:
   --transport stdio|http       Transport mode (default: stdio)
@@ -211,8 +261,25 @@ Options:
   --power-grace-ms <ms>        Delay before executing approved power action (default: 1500)
   --audit-log <path>           Append-only JSONL audit log path
   --no-audit-log               Disable audit logging
-  --format jpeg|png|webp_lossy|webp_lossless  Default capture format (default: jpeg)
+  --format jpeg|png|webp_lossy|webp_lossless  Default capture format (default: jpeg; WebP requires -d:withWebp)
   --quality <1-100>            Default lossy quality (default: 78)
   --max-width <px>             Default max capture width (default: 1280)
+  --shot-mode full|auto|delta  Default post-action/screenshot mode (default: full)
+  --profile core|desktop|office|creative|all  Filter advertised tool schemas (default: all)
+  --no-gzip                    Disable HTTP gzip compression for JSON responses
+  --max-body-mb <MB>           Max HTTP request body size (default: 16)
+  --no-hooks                   Disable global keyboard/Raw Input hooks (for external HUD ownership)
+  --no-corner-failsafe         Disable virtual top-left corner cursor failsafe
+  --failsafe-hotkey <spec>     Emergency failsafe hotkey (default: ctrl+alt+shift+esc)
+  --hotkey <action>=<spec>     Map hotkey (e.g. voice_ptt=ralt, failsafe_trip=ralt+esc) (repeatable)
+  --hotkey-config <path>       Load JSON hotkey mapping file
+  --no-mouse-shake             Disable Raw Input violent left-right mouse-shake takeover
+  --shake-cycles <n>           Left-right shake cycles to steal control (default: 2)
+  --shake-min-px <px>          Minimum horizontal swing distance in counts/px (default: 90)
+  --shake-window-ms <ms>       Max time window for violent shake in ms (default: 850)
+  --private-app <substr>       Block capture/UIA/clipboard while matching app is foreground (repeatable)
+  --default-privacy            Enable built-in password-manager privacy blocklist
+  --allow-unc-paths            Allow UNC (\\server\share) paths in launch_app and Office tools
+  --allow-path <dir>           Restrict Office/file access to directory subtree (repeatable)
   -h, --help                   Show this help text
 """

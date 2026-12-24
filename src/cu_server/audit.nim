@@ -3,7 +3,8 @@
 import std/[json, locks, os, strutils, times]
 
 const SensitiveKeys = [
-  "token", "secret", "password", "code", "authorization",
+  "token", "secret", "password", "pass", "code", "authorization",
+  "api_key", "apikey", "bearer", "credential",
   "text", "value", "content", "data", "clipboard"
 ]
 
@@ -12,11 +13,12 @@ type
     lock: Lock
     path*: string
     enabled*: bool
+    closed: bool
 
   AuditLogger* = ref AuditLoggerObj
 
 proc newAuditLogger*(path: string, enabled: bool = true): AuditLogger =
-  result = AuditLogger(path: path, enabled: enabled and path.len > 0)
+  result = AuditLogger(path: path, enabled: enabled and path.len > 0, closed: false)
   initLock(result.lock)
   if result.enabled:
     try:
@@ -25,6 +27,13 @@ proc newAuditLogger*(path: string, enabled: bool = true): AuditLogger =
         createDir(dir)
     except OSError:
       result.enabled = false
+
+proc close*(logger: AuditLogger) =
+  if logger == nil or logger.closed:
+    return
+  logger.enabled = false
+  logger.closed = true
+  deinitLock(logger.lock)
 
 proc sanitizeArgs*(args: JsonNode): JsonNode {.gcsafe.} =
   if args == nil or args.kind != JObject:

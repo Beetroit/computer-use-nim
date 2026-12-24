@@ -13,6 +13,10 @@ suite "computer-use-nim failsafe":
     check isCornerPosition(2, 1)
     check not isCornerPosition(100, 100)
     check not isCornerPosition(0, 10)
+    # Virtual desktop with secondary monitor to the left (virtualLeft = -1920, virtualTop = 0)
+    check isCornerPosition(-1920, 0, virtualLeft = -1920, virtualTop = 0)
+    check isCornerPosition(-1918, 2, virtualLeft = -1920, virtualTop = 0)
+    check not isCornerPosition(0, 0, virtualLeft = -1920, virtualTop = 0)
 
   test "trip invokes cancel hook and reset clears state":
     gCancelCalls = 0

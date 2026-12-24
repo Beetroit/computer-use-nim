@@ -5,7 +5,6 @@ import std/[math, monotimes, os, strutils, tables, times]
 import winim/lean
 import winim/inc/[winuser, objbase, mmsystem]
 import nim_wincap/types as wctypes
-import nim_winuia/com as uiacom
 import ./[path_engine, pen_input]
 
 const
@@ -85,6 +84,7 @@ type
     stepsSent*: int
     elapsedMs*: int
     maxSyncWaitMs*: int
+    abortedReason*: string
 
   StrokeExecResult* = object
     strokesDrawn*: int
@@ -250,11 +250,27 @@ proc releaseAll*(st: var HeldInputState) =
     releaseModifiers(st.vks)
     st.vks.setLen(0)
 
+proc syncWindowMessageLoop*(hw: HWND, timeoutMs: UINT = 500): int64 =
+  ## Wait for the target window's UI thread to flush queued input/layout work
+  ## (returns in ~0 ms on responsive apps; pauses automatically during stalls like Excel ribbon switches).
+  if hw == 0 or IsWindow(hw) == 0:
+    return 0
+  let t0 = getMonoTime()
+  var res: DWORD_PTR = 0
+  discard SendMessageTimeoutW(hw, WM_NULL, 0, 0, DWORD(SMTO_ABORTIFHUNG or SMTO_BLOCK), timeoutMs, addr res)
+  (getMonoTime() - t0).inMilliseconds
+
 proc clickAt*(x, y: int32, button: string = "left", doubleClick: bool = false,
-              modifiers: openArray[string] = [], holdMs: int = 0) =
+              modifiers: openArray[string] = [], holdMs: int = 0,
+              syncUi: bool = true) =
   let heldMods = pressModifiers(modifiers)
   defer: releaseModifiers(heldMods)
   moveCursor(x, y)
+  var targetHwnd = HWND(0)
+  if syncUi:
+    var pt0 = windef.POINT(x: LONG(x), y: LONG(y))
+    targetHwnd = WindowFromPoint(pt0)
+    discard syncWindowMessageLoop(targetHwnd, 250)
   sleep(15)
   let (downFlag, upFlag) = mouseButtonFlags(button)
   let reps = if doubleClick: 2 else: 1
@@ -270,9 +286,10 @@ proc clickAt*(x, y: int32, button: string = "left", doubleClick: bool = false,
       sendInputs(inputs)
     if i + 1 < reps:
       sleep(35)
+  if syncUi and targetHwnd != 0:
+    discard syncWindowMessageLoop(targetHwnd, 250)
 
 proc computeDragSteps*(x1, y1, x2, y2: int32, durationMs: int, requestedSteps: int = 0): int =
-  ## Return step count for drag interpolation (adaptive when requestedSteps <= 0).
   if requestedSteps > 0:
     return requestedSteps
   let dx = float(x2 - x1)
@@ -290,25 +307,15 @@ proc getCursorPosPhysical*(): tuple[x: int32, y: int32] =
     return (int32(pt.x), int32(pt.y))
   (0'i32, 0'i32)
 
-proc syncWindowMessageLoop(hw: HWND, timeoutMs: UINT = 500): int64 =
-  ## Wait for the target window's UI thread to flush queued input/layout work
-  ## (returns in ~0 ms on responsive apps; pauses automatically during stalls like Excel ribbon switches).
-  if hw == 0 or IsWindow(hw) == 0:
-    return 0
-  let t0 = getMonoTime()
-  var res: DWORD_PTR = 0
-  discard SendMessageTimeoutW(hw, WM_NULL, 0, 0, DWORD(SMTO_ABORTIFHUNG or SMTO_BLOCK), timeoutMs, addr res)
-  (getMonoTime() - t0).inMilliseconds
-
 proc dragBetweenDetailed*(x1, y1, x2, y2: int32, button: string = "left",
                           steps: int = 0, durationMs: int = 300,
                           hoverSettleMs: int = 20, holdMs: int = 60,
                           releaseDelayMs: int = 40,
-                          modifiers: openArray[string] = []): DragResult =
-  ## Perform a robust cross-app drag:
-  ## modifiers -> move -> WM_NULL sync -> hover settle -> button down -> WM_NULL sync -> hold settle ->
-  ## 1 px SM_CXDRAG micro-ramp -> 1 ms-timer smoothstep interpolation with early/periodic
-  ## WM_NULL sync (excluding UI-stall time from pacing) -> WM_NULL sync -> end settle -> button up.
+                          modifiers: openArray[string] = [],
+                          takeoverThresholdPx: int = 0,
+                          cancelCheck: InputCancelCheck = nil): DragResult =
+  ## Perform a robust cross-app drag with try/finally button-release guarantee,
+  ## mid-drag cancel/failsafe/takeover checks, WM_NULL UI-stall sync, and SM_CXDRAG breakaway ramp.
   let (downFlag, upFlag) = mouseButtonFlags(button)
   let heldMods = pressModifiers(modifiers)
   defer: releaseModifiers(heldMods)
@@ -318,116 +325,145 @@ proc dragBetweenDetailed*(x1, y1, x2, y2: int32, button: string = "left",
 
   let tStart = getMonoTime()
   var maxSync: int64 = 0
+  var aborted = ""
   template trackSync(hw: HWND, timeoutMs: UINT): int64 =
     let w = syncWindowMessageLoop(hw, timeoutMs)
     if w > maxSync: maxSync = w
     w
 
   moveCursor(x1, y1)
-  var pt0: windef.POINT
-  pt0.x = LONG(x1)
-  pt0.y = LONG(y1)
+  var pt0 = windef.POINT(x: LONG(x1), y: LONG(y1))
   let targetHwnd = WindowFromPoint(pt0)
   discard trackSync(targetHwnd, 400)
   if hoverSettleMs > 0:
     sleep(hoverSettleMs)
   let startActual = getCursorPosPhysical()
 
-  var downIn = @[makeMouseInput(0, 0, 0, downFlag)]
-  sendInputs(downIn)
-  discard trackSync(targetHwnd, 600)
-  if holdMs > 0:
-    sleep(holdMs)
-
-  let dx = float(x2 - x1)
-  let dy = float(y2 - y1)
-  let dist = hypot(dx, dy)
-  var curX = x1
-  var curY = y1
   var sent = 0
-
-  if dist > 0.5:
-    # Step 1px at a time past SM_CXDRAG/SM_CYDRAG so apps that latch drag origin on threshold
-    # crossing never drop a large initial jump.
-    let dragThr = int(max(4'i32, max(GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)))) + 2
-    let rampMax = min(dragThr, int(dist))
-    for p in 1 .. rampMax:
-      let tx = x1 + int32(round((dx / dist) * float(p)))
-      let ty = y1 + int32(round((dy / dist) * float(p)))
-      if tx != curX or ty != curY:
-        moveCursor(tx, ty)
-        curX = tx
-        curY = ty
-        inc sent
-        sleep(8)
-    discard trackSync(targetHwnd, 600)
-
-    let startMoveX = float(curX)
-    let startMoveY = float(curY)
-    let remDx = float(x2) - startMoveX
-    let remDy = float(y2) - startMoveY
-
-    if durationMs <= 0 or steps > 0:
-      let totalSteps = computeDragSteps(curX, curY, x2, y2, durationMs, steps)
-      let stepSleep = if durationMs > 0: max(0, durationMs div totalSteps) else: 0
-      for i in 1 .. totalSteps:
-        let u = float(i) / float(totalSteps)
-        let frac = u * u * (3.0 - 2.0 * u)
-        let tx = int32(round(startMoveX + remDx * frac))
-        let ty = int32(round(startMoveY + remDy * frac))
-        if tx != curX or ty != curY:
-          moveCursor(tx, ty)
-          curX = tx
-          curY = ty
-          inc sent
-        if i <= 4 or (i mod 4) == 0:
-          discard trackSync(targetHwnd, 600)
-        if stepSleep > 0:
-          sleep(stepSleep)
+  var endActual = startActual
+  var buttonHeld = false
+  try:
+    if cancelCheck != nil and cancelCheck():
+      aborted = "cancelled_or_failsafe"
     else:
-      const StepMs = 8
-      let totalSteps = max(1, durationMs div StepMs)
-      var tMoveStart = getMonoTime()
-      var elapsedBase: int64 = 0
-      for i in 1 .. totalSteps:
-        let u = float(i) / float(totalSteps)
-        let frac = u * u * (3.0 - 2.0 * u)
-        let tx = int32(round(startMoveX + remDx * frac))
-        let ty = int32(round(startMoveY + remDy * frac))
-        if tx != curX or ty != curY:
-          moveCursor(tx, ty)
-          curX = tx
-          curY = ty
-          inc sent
-        if i <= 4 or (i mod 4) == 0:
-          let waited = trackSync(targetHwnd, 600)
-          if waited >= 10:
-            # Exclude UI-stall time from pacing clock so remaining moves don't burst at once.
-            elapsedBase = int64(i * StepMs)
-            tMoveStart = getMonoTime()
-        let targetMs = int64(i * StepMs) - elapsedBase
-        let elapsedMoveMs = (getMonoTime() - tMoveStart).inMilliseconds
-        if targetMs > elapsedMoveMs:
-          sleep(int(targetMs - elapsedMoveMs))
+      var downIn = @[makeMouseInput(0, 0, 0, downFlag)]
+      sendInputs(downIn)
+      buttonHeld = true
+      discard trackSync(targetHwnd, 600)
+      if holdMs > 0:
+        sleep(holdMs)
 
-    if curX != x2 or curY != y2:
-      moveCursor(x2, y2)
-      inc sent
+      let dx = float(x2 - x1)
+      let dy = float(y2 - y1)
+      let dist = hypot(dx, dy)
+      var curX = x1
+      var curY = y1
 
-  discard trackSync(targetHwnd, 600)
-  if releaseDelayMs > 0:
-    sleep(releaseDelayMs)
-  let endActual = getCursorPosPhysical()
-  var upIn = @[makeMouseInput(0, 0, 0, upFlag)]
-  sendInputs(upIn)
-  discard trackSync(targetHwnd, 400)
+      if dist > 0.5:
+        let dragThr = int(max(4'i32, max(GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)))) + 2
+        let rampMax = min(dragThr, int(dist))
+        for p in 1 .. rampMax:
+          if cancelCheck != nil and cancelCheck():
+            aborted = "cancelled_or_failsafe"
+            break
+          let tx = x1 + int32(round((dx / dist) * float(p)))
+          let ty = y1 + int32(round((dy / dist) * float(p)))
+          if tx != curX or ty != curY:
+            moveCursor(tx, ty)
+            curX = tx
+            curY = ty
+            inc sent
+            sleep(8)
+        if aborted.len == 0:
+          discard trackSync(targetHwnd, 600)
+          let startMoveX = float(curX)
+          let startMoveY = float(curY)
+          let remDx = float(x2) - startMoveX
+          let remDy = float(y2) - startMoveY
+
+          if durationMs <= 0 or steps > 0:
+            let totalSteps = computeDragSteps(curX, curY, x2, y2, durationMs, steps)
+            let stepSleep = if durationMs > 0: max(0, durationMs div totalSteps) else: 0
+            for i in 1 .. totalSteps:
+              if cancelCheck != nil and cancelCheck():
+                aborted = "cancelled_or_failsafe"
+                break
+              let u = float(i) / float(totalSteps)
+              let frac = u * u * (3.0 - 2.0 * u)
+              let tx = int32(round(startMoveX + remDx * frac))
+              let ty = int32(round(startMoveY + remDy * frac))
+              if tx != curX or ty != curY:
+                moveCursor(tx, ty)
+                curX = tx
+                curY = ty
+                inc sent
+              if i <= 4 or (i mod 4) == 0:
+                discard trackSync(targetHwnd, 600)
+              if takeoverThresholdPx > 0 and i >= 3 and (i mod 6) == 0:
+                let cur = getCursorPosPhysical()
+                if hypot(float64(cur.x - curX), float64(cur.y - curY)) > float64(takeoverThresholdPx):
+                  aborted = "human_override"
+                  break
+              if stepSleep > 0:
+                sleep(stepSleep)
+          else:
+            const StepMs = 8
+            let totalSteps = max(1, durationMs div StepMs)
+            var tMoveStart = getMonoTime()
+            var elapsedBase: int64 = 0
+            for i in 1 .. totalSteps:
+              if cancelCheck != nil and cancelCheck():
+                aborted = "cancelled_or_failsafe"
+                break
+              let u = float(i) / float(totalSteps)
+              let frac = u * u * (3.0 - 2.0 * u)
+              let tx = int32(round(startMoveX + remDx * frac))
+              let ty = int32(round(startMoveY + remDy * frac))
+              if tx != curX or ty != curY:
+                moveCursor(tx, ty)
+                curX = tx
+                curY = ty
+                inc sent
+              if i <= 4 or (i mod 4) == 0:
+                let waited = trackSync(targetHwnd, 600)
+                if waited >= 10:
+                  elapsedBase = int64(i * StepMs)
+                  tMoveStart = getMonoTime()
+              if takeoverThresholdPx > 0 and i >= 3 and (i mod 6) == 0:
+                let cur = getCursorPosPhysical()
+                if hypot(float64(cur.x - curX), float64(cur.y - curY)) > float64(takeoverThresholdPx):
+                  aborted = "human_override"
+                  break
+              let targetMs = int64(i * StepMs) - elapsedBase
+              let elapsedMoveMs = (getMonoTime() - tMoveStart).inMilliseconds
+              if targetMs > elapsedMoveMs:
+                sleep(int(targetMs - elapsedMoveMs))
+
+          if aborted.len == 0 and (curX != x2 or curY != y2):
+            moveCursor(x2, y2)
+            inc sent
+
+      if aborted.len == 0:
+        discard trackSync(targetHwnd, 600)
+        if releaseDelayMs > 0:
+          sleep(releaseDelayMs)
+      endActual = getCursorPosPhysical()
+  finally:
+    if buttonHeld:
+      try:
+        var upIn = @[makeMouseInput(0, 0, 0, upFlag)]
+        sendInputs(upIn)
+      except OSError:
+        discard
+    discard trackSync(targetHwnd, 400)
 
   DragResult(
     startActual: startActual,
     endActual: endActual,
     stepsSent: sent,
     elapsedMs: int((getMonoTime() - tStart).inMilliseconds),
-    maxSyncWaitMs: int(maxSync)
+    maxSyncWaitMs: int(maxSync),
+    abortedReason: aborted
   )
 
 proc dragBetween*(x1, y1, x2, y2: int32, button: string = "left", steps: int = 0,
@@ -580,16 +616,30 @@ proc scrollAt*(x, y: int32, deltaY: int32 = 0, deltaX: int32 = 0, modifiers: ope
     inputs.add(makeMouseInput(0, 0, cast[DWORD](deltaX * WheelDelta), DWORD(MOUSEEVENTF_HWHEEL)))
   sendInputs(inputs)
 
-proc pressChord*(chord: string) =
+proc pressChord*(chord: string, holdMs: int = 0) =
   let vks = parseKeyChord(chord)
-  var inputs: seq[INPUT] = @[]
-  for vk in vks:
-    inputs.add(makeVkInput(vk, keyUp = false))
-  for i in countdown(vks.len - 1, 0):
-    inputs.add(makeVkInput(vks[i], keyUp = true))
-  sendInputs(inputs)
+  if holdMs > 0:
+    var downIn: seq[INPUT] = @[]
+    var upIn: seq[INPUT] = @[]
+    for vk in vks:
+      downIn.add(makeVkInput(vk, keyUp = false))
+    for i in countdown(vks.len - 1, 0):
+      upIn.add(makeVkInput(vks[i], keyUp = true))
+    sendInputs(downIn)
+    try:
+      sleep(holdMs)
+    finally:
+      try: sendInputs(upIn)
+      except OSError: discard
+  else:
+    var inputs: seq[INPUT] = @[]
+    for vk in vks:
+      inputs.add(makeVkInput(vk, keyUp = false))
+    for i in countdown(vks.len - 1, 0):
+      inputs.add(makeVkInput(vks[i], keyUp = true))
+    sendInputs(inputs)
 
-proc typeUnicodeText*(text: string, delayMs: int = 0) =
+proc typeUnicodeText*(text: string, delayMs: int = 0, cancelCheck: InputCancelCheck = nil) =
   if text.len == 0:
     return
   let wideLen = MultiByteToWideChar(UINT(CP_UTF8), 0, cast[LPCCH](unsafeAddr text[0]), int32(text.len), nil, 0)
@@ -598,25 +648,41 @@ proc typeUnicodeText*(text: string, delayMs: int = 0) =
   var buf = newSeq[uint16](wideLen)
   discard MultiByteToWideChar(UINT(CP_UTF8), 0, cast[LPCCH](unsafeAddr text[0]), int32(text.len), cast[LPWSTR](addr buf[0]), wideLen)
   if delayMs <= 0:
-    var inputs = newSeqOfCap[INPUT](buf.len * 2)
+    const MaxEventsPerBurst = 256
+    var inputs = newSeqOfCap[INPUT](min(buf.len * 2, MaxEventsPerBurst))
     for cu in buf:
+      if cancelCheck != nil and cancelCheck():
+        break
       if cu == uint16(ord('\r')):
         continue
       elif cu == uint16(ord('\n')):
         inputs.add(makeVkInput(int32(VK_RETURN), false))
         inputs.add(makeVkInput(int32(VK_RETURN), true))
+      elif cu == uint16(ord('\t')):
+        inputs.add(makeVkInput(int32(VK_TAB), false))
+        inputs.add(makeVkInput(int32(VK_TAB), true))
       else:
         inputs.add(makeUnicodeInput(cu, false))
         inputs.add(makeUnicodeInput(cu, true))
-    sendInputs(inputs)
+      if inputs.len >= MaxEventsPerBurst:
+        sendInputs(inputs)
+        inputs.setLen(0)
+        sleep(2)
+    if inputs.len > 0:
+      sendInputs(inputs)
   else:
     for cu in buf:
+      if cancelCheck != nil and cancelCheck():
+        break
       var inputs: seq[INPUT] = @[]
       if cu == uint16(ord('\r')):
         continue
       elif cu == uint16(ord('\n')):
         inputs.add(makeVkInput(int32(VK_RETURN), false))
         inputs.add(makeVkInput(int32(VK_RETURN), true))
+      elif cu == uint16(ord('\t')):
+        inputs.add(makeVkInput(int32(VK_TAB), false))
+        inputs.add(makeVkInput(int32(VK_TAB), true))
       else:
         inputs.add(makeUnicodeInput(cu, false))
         inputs.add(makeUnicodeInput(cu, true))
@@ -666,9 +732,10 @@ proc clipboardSetText*(text: string) =
   if EmptyClipboard() == 0:
     raise newException(OSError, "EmptyClipboard failed.")
 
-  let bs = uiacom.toBstr(text)
-  let wideLen = int(SysStringLen(bs.raw))
-  let byteCount = (wideLen + 1) * sizeof(uint16)
+  let wideLen =
+    if text.len == 0: 0
+    else: int(MultiByteToWideChar(UINT(CP_UTF8), 0, cast[LPCCH](unsafeAddr text[0]), int32(text.len), nil, 0))
+  let byteCount = (max(0, wideLen) + 1) * sizeof(uint16)
   let hMem = GlobalAlloc(GmemMoveable, SIZE_T(byteCount))
   if hMem == 0:
     raise newException(OSError, "GlobalAlloc failed for clipboard text.")
@@ -677,8 +744,8 @@ proc clipboardSetText*(text: string) =
     discard GlobalFree(hMem)
     raise newException(OSError, "GlobalLock failed for clipboard text.")
   if wideLen > 0:
-    copyMem(dst, cast[pointer](bs.raw), wideLen * sizeof(uint16))
-  cast[ptr UncheckedArray[uint16]](dst)[wideLen] = 0'u16
+    discard MultiByteToWideChar(UINT(CP_UTF8), 0, cast[LPCCH](unsafeAddr text[0]), int32(text.len), cast[LPWSTR](dst), int32(wideLen))
+  cast[ptr UncheckedArray[uint16]](dst)[max(0, wideLen)] = 0'u16
   discard GlobalUnlock(hMem)
 
   if SetClipboardData(CfUnicodeText, hMem) == 0:
